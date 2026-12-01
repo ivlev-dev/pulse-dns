@@ -5,6 +5,7 @@
 //! собирается заново, поэтому upstream-заголовки и EDNS-опции не утекают
 //! клиенту.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -33,6 +34,10 @@ use crate::upstream::{
     UpstreamClient, UpstreamCounters, UpstreamOptions, UpstreamResponse, UpstreamStats,
     UpstreamTransport, is_retryable_rcode, prepare, verify_response,
 };
+
+thread_local! {
+    static CACHE_ENCODE: RefCell<EncodeScratch> = const { RefCell::new(EncodeScratch::new()) };
+}
 
 /// TTL синтетических ответов blocklist/override.
 const SYNTHETIC_TTL: u32 = 60;
@@ -1070,80 +1075,82 @@ impl Resolver {
         let secure = hit.secure() == SecurityState::Secure;
         let remaining = hit.remaining();
 
-        let mut scratch = EncodeScratch::new();
-        let mut encoder = Encoder::new(out, EncodeOptions::compressed(), &mut scratch);
-        if let Err(error) = encoder.begin_message(request.id) {
-            return Some(Err(error));
-        }
-        if let Err(error) = encoder.write_question_wire(qname, qtype, qclass) {
-            return Some(Err(error));
-        }
-        let mut stored = 0_usize;
-        for rr in hit.rrs() {
-            if let Err(error) = encoder.write_rr_raw(
-                rr.owner,
-                rr.rr_type,
-                rr.class,
-                Ttl::from_wire(remaining),
-                rr.rdata,
-            ) {
+        CACHE_ENCODE.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let mut encoder = Encoder::new(out, EncodeOptions::compressed(), &mut scratch);
+            if let Err(error) = encoder.begin_message(request.id) {
                 return Some(Err(error));
             }
-            stored = stored.saturating_add(1);
-        }
-        drop(hit);
-        let mut answers = if negative { 0 } else { stored };
-        let authority = if negative { stored } else { 0 };
-
-        if !negative
-            && qtype != Rtype::RRSIG
-            && cache.may_have_signatures()
-            && let Some(signatures) =
-                cache.peek_wire(qname, Rtype::RRSIG, Rclass::IN, accept_unvalidated)
-        {
-            for rr in signatures.rrs() {
+            if let Err(error) = encoder.write_question_wire(qname, qtype, qclass) {
+                return Some(Err(error));
+            }
+            let mut stored = 0_usize;
+            for rr in hit.rrs() {
                 if let Err(error) = encoder.write_rr_raw(
                     rr.owner,
                     rr.rr_type,
                     rr.class,
-                    Ttl::from_wire(signatures.remaining()),
+                    Ttl::from_wire(remaining),
                     rr.rdata,
                 ) {
                     return Some(Err(error));
                 }
-                answers = answers.saturating_add(1);
+                stored = stored.saturating_add(1);
             }
-        }
+            drop(hit);
+            let mut answers = if negative { 0 } else { stored };
+            let authority = if negative { stored } else { 0 };
 
-        let edns = request.edns.map(|edns| {
-            Edns::new(edns.payload.clamp(512, pulse_dns::EDNS_DEFAULT_PAYLOAD))
-                .with_dnssec_ok(edns.dnssec_ok)
-        });
-        if let Some(edns) = &edns
-            && let Err(error) = encoder.write_edns(edns)
-        {
-            return Some(Err(error));
-        }
-        let flags = response_flags(request, rcode, validation_enabled && secure);
-        let counts = HeaderCounts {
-            question: 1,
-            answer: u16::try_from(answers).unwrap_or(u16::MAX),
-            authority: u16::try_from(authority).unwrap_or(u16::MAX),
-            additional: u16::from(edns.is_some()),
-        };
-        let len = match encoder.finish(flags, counts) {
-            Ok(len) => len,
-            Err(error) => return Some(Err(error)),
-        };
-        let meta = ResponseMeta {
-            rcode,
-            answers: u16::try_from(answers).unwrap_or(u16::MAX),
-            authority_ns: false,
-            authority_soa: negative,
-            cache_hit: true,
-            secure: validation_enabled && secure,
-        };
-        Some(Ok((len, meta)))
+            if !negative
+                && qtype != Rtype::RRSIG
+                && cache.may_have_signatures()
+                && let Some(signatures) =
+                    cache.peek_wire(qname, Rtype::RRSIG, Rclass::IN, accept_unvalidated)
+            {
+                for rr in signatures.rrs() {
+                    if let Err(error) = encoder.write_rr_raw(
+                        rr.owner,
+                        rr.rr_type,
+                        rr.class,
+                        Ttl::from_wire(signatures.remaining()),
+                        rr.rdata,
+                    ) {
+                        return Some(Err(error));
+                    }
+                    answers = answers.saturating_add(1);
+                }
+            }
+
+            let edns = request.edns.map(|edns| {
+                Edns::new(edns.payload.clamp(512, pulse_dns::EDNS_DEFAULT_PAYLOAD))
+                    .with_dnssec_ok(edns.dnssec_ok)
+            });
+            if let Some(edns) = &edns
+                && let Err(error) = encoder.write_edns(edns)
+            {
+                return Some(Err(error));
+            }
+            let flags = response_flags(request, rcode, validation_enabled && secure);
+            let counts = HeaderCounts {
+                question: 1,
+                answer: u16::try_from(answers).unwrap_or(u16::MAX),
+                authority: u16::try_from(authority).unwrap_or(u16::MAX),
+                additional: u16::from(edns.is_some()),
+            };
+            let len = match encoder.finish(flags, counts) {
+                Ok(len) => len,
+                Err(error) => return Some(Err(error)),
+            };
+            let meta = ResponseMeta {
+                rcode,
+                answers: u16::try_from(answers).unwrap_or(u16::MAX),
+                authority_ns: false,
+                authority_soa: negative,
+                cache_hit: true,
+                secure: validation_enabled && secure,
+            };
+            Some(Ok((len, meta)))
+        })
     }
 
     fn is_blocked(&self, qname: &Name) -> bool {

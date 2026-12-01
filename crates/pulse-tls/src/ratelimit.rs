@@ -63,7 +63,8 @@ struct Bucket {
 #[derive(Debug)]
 pub struct RateLimiter {
     config: RateLimitConfig,
-    buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    shards: Box<[Mutex<HashMap<IpAddr, Bucket>>]>,
+    per_shard: usize,
 }
 
 impl RateLimiter {
@@ -74,9 +75,12 @@ impl RateLimiter {
     /// [`Error::InvalidConfig`] при некорректных параметрах.
     pub fn new(config: RateLimitConfig) -> Result<Self, Error> {
         config.validate()?;
+        let shards = config.max_entries.clamp(1, 16);
+        let per_shard = config.max_entries.div_ceil(shards);
         Ok(Self {
             config,
-            buckets: Mutex::new(HashMap::new()),
+            shards: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
+            per_shard,
         })
     }
 
@@ -93,7 +97,11 @@ impl RateLimiter {
     }
 
     fn allow_at(&self, ip: IpAddr, now: Instant) -> bool {
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = shard_index(ip, self.shards.len());
+        let Some(shard) = self.shards.get(index) else {
+            return false;
+        };
+        let mut buckets = shard.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(bucket) = buckets.get_mut(&ip) {
             refill(bucket, now, self.config);
             bucket.last = now;
@@ -103,9 +111,9 @@ impl RateLimiter {
             }
             return false;
         }
-        if buckets.len() >= self.config.max_entries {
+        if buckets.len() >= self.per_shard {
             buckets.retain(|_, bucket| now.duration_since(bucket.last) < STALE_AFTER);
-            if buckets.len() >= self.config.max_entries {
+            if buckets.len() >= self.per_shard {
                 return false;
             }
         }
@@ -118,6 +126,23 @@ impl RateLimiter {
         );
         true
     }
+}
+
+fn shard_index(ip: IpAddr, shards: usize) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let bytes: [u8; 16] = match ip {
+        IpAddr::V4(address) => {
+            let mut bytes = [0_u8; 16];
+            bytes[..4].copy_from_slice(&address.octets());
+            bytes
+        }
+        IpAddr::V6(address) => address.octets(),
+    };
+    for byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    usize::try_from(hash % u64::try_from(shards.max(1)).unwrap_or(1)).unwrap_or(0)
 }
 
 fn refill(bucket: &mut Bucket, now: Instant, config: RateLimitConfig) {

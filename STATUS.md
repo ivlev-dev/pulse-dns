@@ -69,6 +69,12 @@
   без парсинга CIDR и лишнего `RwLock` на пакет.
 - `OrderKey`: исправлена монотонность для имён с `0x00`/`0xFF`
   (escape `b+1`, `0xFF → 0xFF,0x01`); proptest снова зелёный.
+- `FastPlan`: слотов ответа 17 вместо 33; `synth_storage` перенесён в
+  per-thread `Scratch`, без 4 КБ memset на каждый запрос.
+- `pulse-tls` rate limiter: таблица шардирована по IP (до 16 шардов), нет
+  единого `Mutex` на все транспорты.
+- `pulse-resolver`: `EncodeScratch` в thread-local, кеш-хит не создаёт 5 КБ
+  состояния на ответ.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

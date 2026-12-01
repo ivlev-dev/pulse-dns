@@ -76,6 +76,7 @@ pub struct Scratch {
     targets: Vec<Name>,
     seen: HashSet<(Name, Rtype)>,
     signatures: HashSet<(Name, Rdata)>,
+    synth: Vec<[u8; MAX_NAME_WIRE_LEN]>,
 }
 
 impl Scratch {
@@ -583,8 +584,11 @@ impl QueryEngine {
         let signed = do_bit && snapshot.signed_ref();
 
         let mut wildcard_wire = [0_u8; MAX_NAME_WIRE_LEN];
-        let mut synth_storage = [[0_u8; MAX_NAME_WIRE_LEN]; MAX_CNAME_CHAIN];
-        let mut synth_pool = NameBufferPool::new(&mut synth_storage);
+        let Scratch { encode, synth, .. } = scratch;
+        if synth.len() < MAX_CNAME_CHAIN {
+            synth.resize_with(MAX_CNAME_CHAIN, || [0_u8; MAX_NAME_WIRE_LEN]);
+        }
+        let mut synth_pool = NameBufferPool::new(synth.as_mut_slice());
         let mut plan = FastPlan::new();
         match resolve_fast(
             snapshot,
@@ -675,7 +679,7 @@ impl QueryEngine {
             .with_ad(false)
             .with_tc(false)
             .with_rcode_bits(rcode.header_bits());
-        let mut encoder = Encoder::new(buffer, EncodeOptions::compressed(), &mut scratch.encode);
+        let mut encoder = Encoder::new(buffer, EncodeOptions::compressed(), encode);
         encoder.begin_message(request.id()).ok()?;
         encoder
             .write_question_wire(qname.as_wire(), qtype, request.qclass())
@@ -1448,7 +1452,7 @@ impl QueryEngine {
 
 /// Максимум записей ответа в быстром пути: цепочка `CNAME`/`DNAME` + финальный
 /// RRset. Шаг `DNAME` добавляет две записи (`DNAME` и синтезированный `CNAME`).
-const FAST_ANSWER_SLOTS: usize = 2 * MAX_CNAME_CHAIN + 1;
+const FAST_ANSWER_SLOTS: usize = MAX_CNAME_CHAIN + 1;
 /// Максимум целей additional, обрабатываемых без аллокаций.
 const FAST_TARGET_SLOTS: usize = 16;
 /// Максимум proof-владельцев, запоминаемых для dedup в быстром пути.
@@ -1619,7 +1623,7 @@ struct NameBufferPool<'a> {
 }
 
 impl<'a> NameBufferPool<'a> {
-    fn new(storage: &'a mut [[u8; MAX_NAME_WIRE_LEN]; MAX_CNAME_CHAIN]) -> Self {
+    fn new(storage: &'a mut [[u8; MAX_NAME_WIRE_LEN]]) -> Self {
         Self {
             slots: storage.iter_mut(),
         }
