@@ -134,9 +134,10 @@ DoH3/DoQ — серверные транспорты; upstream-клиенты р
 остаются HTTP/1.1/DoT (h2/h3 upstream нет). Jobs/audit в памяти (TTL 24 ч /
 ring 4096), import только `text/plain`. DNSCrypt-сертификат без hot-reload;
 0-RTT выключен; нет HSM/PKCS#11. Один статический control-токен у резолвера;
-аудит-файл не персистентный. NSEC3 для secondary-зон не генерируется.
+аудит-файл не персистентный.
 REST — MVP-подмножество спецификации; API доступен только на loopback (без
-TLS). DNS Cookies и полноценный RRL авторитетного сервера (`pulsed`) нет; у
+TLS). Per-zone `allow_query` и `forward_upstreams` хранятся в каталоге v2
+(`T_ZONE_EXTRA`). DNS Cookies и полноценный RRL авторитетного сервера (`pulsed`) нет; у
 резолвера RRL есть. 0x20 echo нет. Loom в CI нет (Miri — continue-on-error).
 RRset warm 842 нс при 1M (было 1.57 µs); cold 27.7–41.4 µs (было 83.6); 0 allocs;
 zone index ~113–122 нс; e2e A p50 46.8 µs.
@@ -625,8 +626,9 @@ cargo deny check
 - DNSSEC: NSEC и NSEC3 (SHA-1, Opt-Out включается `nsec3_opt_out`),
   автоматическая ротация KSK/ZSK по RFC 7583 (`rotation`: pre-publish →
   double-sign → active → retire, состояние в `0600`-файле), RFC 5011 для
-  резолвера (`trust_anchor = { path, state }`); NSEC3 для secondary-зон не
-  генерируется; для secondary-зон ключи не ротируются автоматически.
+  резолвера (`trust_anchor = { path, state }`); NSEC3 для secondary-зон
+  генерируется при AXFR/IXFR-in, если зона настроена на DNSSEC; для secondary-зон
+  ключи не ротируются автоматически.
 - Резолвер: upstream DoH только HTTP/1.1; пул keep-alive DoT/DoH (по
   умолчанию 4) с backoff; RRL по классам ответов есть; DNS Cookies нет; 0x20
   echo нет. Control-plane: один статический bearer-токен; аудит-файл не

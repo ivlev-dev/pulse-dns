@@ -7,7 +7,7 @@
 | M2 | `pulse-dns`: wire-формат | ✅ выполнено |
 | M3 | `pulsed`: авторитетный сервер (UDP/TCP, primary/secondary, REST, транспорты DoT/DoH/DNSCrypt) + межпроцессная запись v2 (ADR 0007) | ✅ выполнено |
 | M4 | `pulseresolved`: рекурсия, кеш, ad-block, overrides (базовый сервис) | ✅ выполнено |
-| M5 | DNSSEC (sign/validate), затем DNSCrypt | ✅ выполнено: NSEC и NSEC3-подпись (SHA-1, salt/iterations, NSEC3PARAM, RRSIG, негативные доказательства, Opt-Out), DNSCrypt UDP/TCP, автоматическая ротация KSK/ZSK (RFC 7583), RFC 5011 в резолвере. Residual: NSEC3 для secondary-зон не генерируется; ключи secondary-зон не ротируются автоматически |
+| M5 | DNSSEC (sign/validate), затем DNSCrypt | ✅ выполнено: NSEC и NSEC3-подпись (SHA-1, salt/iterations, NSEC3PARAM, RRSIG, негативные доказательства, Opt-Out), DNSCrypt UDP/TCP, автоматическая ротация KSK/ZSK (RFC 7583), RFC 5011 в резолвере. Residual: ключи secondary-зон не ротируются автоматически |
 | M6 | DoT/DoH, observability, нагрузочные тесты | ✅ выполнено: DoT, DoH (HTTP/1.1, HTTP/2, HTTP/3), DoQ, DNSCrypt UDP/TCP в `pulsed` и `pulseresolved`; ACL/RRL/метрики на всех транспортах; fuzz (5 таргетов), Miri, `cargo deny`; control API резолвера. Residual: upstream h2/h3 у резолвера нет (HTTP/1.1/DoT); 0-RTT выключен |
 
 ## Остаточные ограничения (не блокируют v1)
@@ -17,7 +17,7 @@
 - Jobs/audit в памяти (TTL 24 ч / ring 4096); import только `text/plain`.
 - DNSCrypt-сертификат без hot-reload; 0-RTT выключен; нет HSM/PKCS#11.
 - Один статический control-токен у резолвера; аудит-файл не персистентный.
-- NSEC3 для secondary-зон не генерируется; ключи secondary-зон не ротируются автоматически.
+- Ключи secondary-зон не ротируются автоматически.
 - REST — MVP-подмножество спецификации; API доступен только на loopback (без TLS).
 - DNS Cookies и полноценный RRL авторитетного сервера (`pulsed`) нет; 0x20 echo нет.
 - RRset lookup ~2–4.9 µs при 1M против цели 500 нс (не достигнута).

@@ -25,7 +25,7 @@
 
 - **Стандартное ядро** (primary/secondary, DNSSEC-подпись NSEC/NSEC3, AXFR/IXFR/NOTIFY/TSIG, RFC 2136, рекурсия, кеш, DNSSEC-валидация, ACL, RRL, DoT/DoH/DoQ) у pulse-dns закрыто; по числу встроенных транспортов (DoT + DoH 1.1/2/3 + DoQ + DNSCrypt) мы шире BIND 9.20 и PowerDNS.
 
-- **Крупные функциональные пробелы**: нет catalog zones (RFC 9432), views/split-horizon, stub-зон, per-zone query ACL, непрерывного inline-signing, HSM/PKCS#11, SQL-backend'ов и DNS Cookies. У авторитетного сервера нет RRL; у резолвера — prefetch, serve-stale, RPZ и персистентности кеша.
+- **Крупные функциональные пробелы**: нет catalog zones (RFC 9432), views/split-horizon, stub-зон, непрерывного inline-signing, HSM/PKCS#11, SQL-backend'ов и DNS Cookies. У авторитетного сервера нет RRL; у резолвера — prefetch, serve-stale, RPZ и персистентности кеша.
 
 - **BIND 9.20** — самый полный по авторитетной части (views, catalog consumer, per-zone allow-query, update-policy, SIG(0), inline-signing, RRL), но без DoQ/DoH3/DNSCrypt и без REST API.
 
@@ -48,11 +48,11 @@
 | Primary-зоны | ✅ | ✅ | ⚠️ | ✅ | ⚠️ |
 | Secondary-зоны (AXFR/IXFR-in, refresh/expire) | ✅ | ✅ | ⚠️ | ✅ | ❌ |
 | Reverse-зоны (in-addr.arpa / ip6.arpa) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Forward-зоны | ⚠️ | ✅ | ✅ | ❌ | ✅ |
+| Forward-зоны | ✅ | ✅ | ✅ | ❌ | ✅ |
 | Stub / static-stub зоны | ❌ | ✅ | ✅ | ❌ | ❌ |
 | Catalog zones (RFC 9432) | ❌ | ⚠️ | ❌ | ✅ | ❌ |
 | Views / split-horizon | ❌ | ✅ | ✅ | ✅ | ❌ |
-| Per-zone ACL (allow-query) | ⚠️ | ✅ | ⚠️ | ⚠️ | ❌ |
+| Per-zone ACL (allow-query) | ✅ | ✅ | ⚠️ | ⚠️ | ❌ |
 
 ### 2.2. DNSSEC
 
@@ -209,7 +209,7 @@
 
 #### A.4. Forward-зоны
 
-- **pulse-dns** — частично. kind=forward есть в модели/API и формате, но forward_upstreams не используются в пути ответа. `crates/pulse-zonefile/src/zone_meta.rs`
+- **pulse-dns** — да. `forward_upstreams` хранятся в настройках зоны и используются в пути ответа (UDP/TCP/DoT/DoH/DoQ/DNSCrypt); forward-зона не отвечает из локального zonefile. `crates/pulsed/src/store.rs`
 - **BIND 9.20** — да. type forward с forwarders, в т.ч. per-zone. [BIND ARM 9.20](https://bind9.readthedocs.io/en/v9.20.15/reference.html#namedconf-statement-type)
 - **Unbound 1.22** — да. forward-zone с forward-addr/host и TLS-апстримом. [Unbound 1.22 manual](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#forward-zone-options)
 - **PowerDNS Auth 5.1** — нет. Такого типа зоны нет; forwarding — задача резолвера/dnsdist. [PowerDNS Auth docs](https://doc.powerdns.com/authoritative/modes-of-operation.html)
@@ -241,7 +241,7 @@
 
 #### A.8. Per-zone ACL (allow-query)
 
-- **pulse-dns** — частично. Есть allow_zones для transfer/update и общий TLS-ACL; per-zone query ACL для UDP/TCP нет. `crates/pulsed/src/config.rs`
+- **pulse-dns** — да. Per-zone `allow_query` (CIDR) в настройках зоны; проверка в `QueryEngine` до кеша, `REFUSED` для источника вне ACL. `crates/pulse-server/src/application/query.rs`
 - **BIND 9.20** — да. allow-query в zone/view переопределяет глобальный. [BIND ARM 9.20](https://bind9.readthedocs.io/en/v9.20.15/reference.html#namedconf-statement-allow-query)
 - **Unbound 1.22** — частично. access-control — по клиенту, не по зоне; per-zone allow-query нет. [Unbound 1.22 manual](https://github.com/NLnetLabs/unbound/blob/release-1.22.0/doc/unbound.conf.5.in)
 - **PowerDNS Auth 5.1** — частично. ALLOW-AXFR-FROM / ALLOW-DNSUPDATE-FROM / TSIG-метаданные; ACL на обычные запросы нет. [PowerDNS Auth docs](https://doc.powerdns.com/authoritative/domainmetadata.html#allow-axfr-from)
@@ -268,7 +268,7 @@
 
 #### A.11. NSEC / NSEC3 / opt-out
 
-- **pulse-dns** — да. NSEC и NSEC3 (salt/iterations, closest encloser, wildcard, opt-out); для secondary NSEC3 не генерируется. `crates/pulse-dnssec/src/denial/mod.rs`
+- **pulse-dns** — да. NSEC и NSEC3 (salt/iterations, closest encloser, wildcard, opt-out); для secondary NSEC3 генерируется при AXFR/IXFR-in, если зона настроена на DNSSEC. `crates/pulse-dnssec/src/denial/mod.rs`
 - **BIND 9.20** — да. NSEC/NSEC3, nsec3param, opt-out, narrow. [BIND ARM 9.20](https://bind9.readthedocs.io/en/v9.20.15/reference.html#namedconf-statement-nsec3param)
 - **Unbound 1.22** — нет. Только валидация denial-доказательств. [Unbound 1.22 manual](https://github.com/NLnetLabs/unbound/blob/release-1.22.0/doc/unbound.conf.5.in)
 - **PowerDNS Auth 5.1** — да. NSEC/NSEC3, NSEC3PARAM, NSEC3NARROW, opt-out. [PowerDNS Auth docs](https://doc.powerdns.com/authoritative/domainmetadata.html#nsec3narrow)
@@ -579,7 +579,7 @@
 
 #### R.2. Forward
 
-- **pulse-dns** — да. Глобальный forward-режим со смешанными upstream и failover; per-zone forward нет. `crates/pulse-resolver/src/forward.rs`
+- **pulse-dns** — да. Глобальный forward-режим резолвера и per-zone forward-зоны `pulsed` (UDP/TCP/DoT/DoH/DoQ/DNSCrypt). `crates/pulse-resolver/src/forward.rs`
 - **BIND 9.20** — да. forwarders, forward only/first, per-zone. [BIND ARM 9.20](https://bind9.readthedocs.io/en/v9.20.15/reference.html#namedconf-statement-forwarders)
 - **Unbound 1.22** — да. forward-zone (per-zone). [Unbound 1.22 manual](https://unbound.docs.nlnetlabs.nl/en/latest/manpages/unbound.conf.html#forward-zone-options)
 - **PowerDNS Auth 5.1** — нет. Не резолвер. [PowerDNS Auth docs](https://doc.powerdns.com/authoritative/modes-of-operation.html)
@@ -779,9 +779,9 @@
 - **Catalog zones (RFC 9432)** — ни producer, ни consumer; авто-провижининг зон из каталога невозможен.
 - **Views / split-horizon** — один набор зон для всех клиентов; нельзя отдать разный ответ internal/external.
 - **Stub-зоны** — нет. **Forward-зоны** — только `kind=forward` в модели/API и поле upstreams в формате; фактического резолвинга через upstream в `pulsed` нет.
-- **Per-zone query ACL** — нет `allow-query` на зону. Есть только: общий `tls_allow_from` для DoT/DoH/DoQ, `transfer.allow_zones` и `update.allow_zones`.
+- **Per-zone query ACL** — реализован (`allow_query` в настройках зоны); общий `tls_allow_from`, `transfer.allow_zones` и `update.allow_zones` остаются отдельными слоями.
 - **ACL на обычные UDP/TCP-запросы** — нет вообще: plain DNS принимает запросы от любого источника.
-- **NSEC3 для secondary-зон** и **автоматическая ротация ключей secondary** — не генерируются/не выполняются.
+- **Автоматическая ротация ключей secondary** — не выполняется; NSEC3 для secondary генерируется при AXFR/IXFR-in.
 - **Непрерывный inline-signing** — подпись при старте, по job/API и после ротации; автоматической переподписи при изменении данных/истечении подписей нет.
 - **Алгоритмы**: нет подписи Ed448, RSA/SHA-512 (10), ECDSA P-384 (14); SHA-1 (5/7) — только legacy-валидация по opt-in. Ed448 не валидируется.
 - **HSM/PKCS#11** — нет; ключи только файлами.
@@ -801,7 +801,7 @@
 - **Персистентность кеша** — нет; после рестарта кеш пуст.
 - **RPZ** — нет; есть blocklist/allowlist/HTTPS-фиды и overrides. Триггеров по IP/NS/NSDNAME и действий RPZ нет.
 - **Local zones** — только overrides A/AAAA/CNAME; полноценных local-zone/local-data нет.
-- **Stub-зоны и per-zone forward** — нет; forward-режим глобальный.
+- **Stub-зоны** — нет; per-zone forward реализован.
 - **DoH/DoQ-апстрим** — нет; только UDP/TCP/DoT/DoH 1.1.
 - **DoH/3 вниз** — нет.
 - **DNS Cookies** (входящие и исходящие) — нет.

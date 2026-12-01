@@ -59,6 +59,17 @@ fn thread_masks() -> Vec<(String, Vec<usize>)> {
     out
 }
 
+fn wait_for_worker_gone(name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !thread_masks().into_iter().any(|(thread, _)| thread == name) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("worker thread {name} did not stop");
+}
+
 fn wait_for_worker_mask(name: &str) -> Vec<usize> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -93,6 +104,7 @@ fn worker_is_pinned_to_the_requested_cpu() {
     server.start().expect("start");
     assert_eq!(wait_for_worker_mask("pulse-udp-0"), vec![target]);
     server.shutdown().expect("shutdown");
+    wait_for_worker_gone("pulse-udp-0");
 }
 
 #[test]
@@ -109,6 +121,7 @@ fn empty_affinity_keeps_the_process_mask() {
     // Без явного списка worker наследует маску процесса (регрессии нет).
     assert_eq!(wait_for_worker_mask("pulse-udp-0"), process_mask);
     server.shutdown().expect("shutdown");
+    wait_for_worker_gone("pulse-udp-0");
 }
 
 #[test]

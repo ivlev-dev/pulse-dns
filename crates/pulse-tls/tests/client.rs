@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::Duration;
 
 use common::{dns_query, echo_handler, test_cert};
@@ -69,19 +71,24 @@ fn dot_client_rejects_untrusted_certificate() {
 #[test]
 fn dot_client_reports_timeout() {
     let cert = test_cert();
-    let mut server = dot_server(&cert);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let stall = thread::spawn(move || {
+        if listener.accept().is_ok() {
+            thread::sleep(Duration::from_millis(300));
+        }
+    });
     let tls = ClientTlsConfig::with_ca_pem(cert.cert_pem.as_bytes(), b"dot").expect("client tls");
-    let client =
-        DotClient::from_addr_with_tls(server.local_addr(), "localhost", tls).expect("client");
+    let client = DotClient::from_addr_with_tls(addr, "localhost", tls).expect("dot client");
     let error = client
         .query(
             &dns_query(1),
-            Duration::from_millis(1),
-            Duration::from_millis(1),
+            Duration::from_millis(100),
+            Duration::from_millis(100),
         )
-        .expect_err("zero-ish timeout must fail");
-    assert!(error.is_timeout() || error.is_closed());
-    server.shutdown().expect("shutdown");
+        .expect_err("stalled TLS handshake must time out");
+    assert!(error.is_timeout() || error.is_closed(), "{error:?}");
+    stall.join().expect("stall thread");
 }
 
 #[test]

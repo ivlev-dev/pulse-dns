@@ -10,6 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 mod common;
@@ -23,6 +24,8 @@ use pulsed::config::{Config, Durability, Role, TcpConfig};
 const TOKEN: &str = "pd_live_roles_0123456789abcdefabcd";
 const ZONE: &str = "roles.test.";
 const ZONE_PATH: &str = "/api/v1/zones/roles.test.";
+
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Response {
     status: u16,
@@ -248,6 +251,7 @@ fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut probe: F) -> bool {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dns_and_api_share_zonefile_and_rest_writes_are_visible() {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let zone = TempZone::with_import("roles-share", "example.com.", &common::example_zone());
     let dir = tempfile::tempdir().expect("dir");
     let udp_port = free_udp_port();
@@ -351,6 +355,7 @@ fn dns_and_api_share_zonefile_and_rest_writes_are_visible() {
 /// Второй single-process `all` на том же файле получает `Busy`.
 #[test]
 fn second_all_process_is_busy() {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let zone = TempZone::with_import("roles-busy", "example.com.", &common::example_zone());
     let dir = tempfile::tempdir().expect("dir");
     let udp_port = free_udp_port();
@@ -402,6 +407,7 @@ fn second_all_process_is_busy() {
 /// результат виден роли `dns`.
 #[test]
 fn journal_replay_on_api_restart_is_visible_to_dns() {
+    let _guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let zone = TempZone::with_import("roles-journal", "example.com.", &common::example_zone());
     let dir = tempfile::tempdir().expect("dir");
     let udp_port = free_udp_port();

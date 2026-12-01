@@ -4,7 +4,9 @@ db-path = "$CARGO_HOME/advisory-dbs"
 yanked = "warn"
 unmaintained = "workspace"
 unsound = "workspace"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only; release build uses the default serial backend and ed25519-dalek 3.0.0 requires curve25519-dalek ^5" },
+]
 
 [licenses]
 allow = [

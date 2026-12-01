@@ -207,8 +207,8 @@
 - Jobs/audit в памяти (TTL 24 ч / ring 4096), import только `text/plain`.
 - DNSCrypt-сертификат без hot-reload; 0-RTT выключен; нет HSM/PKCS#11.
 - Один статический control-токен у резолвера; аудит-файл не персистентный.
-- NSEC3 для secondary-зон не генерируется; для secondary-зон ключи не ротируются
-  автоматически.
+- Для secondary-зон ключи не ротируются автоматически (NSEC3 генерируется при
+  AXFR/IXFR-in, если зона настроена на DNSSEC).
 - REST — MVP-подмножество спецификации (хотя доведён по jobs/transfers/audit);
   API доступен только на loopback (без TLS).
 - DNS UPDATE: primary/Serving только; secondary/forward → `REFUSED`;
@@ -234,6 +234,12 @@
   иначе L2; epoll даёт сопоставимый qps.
 - DNS Cookies нет; 0x20 echo нет; полноценный RRL авторитетного сервера
   (`pulsed`) нет.
+- Per-zone `allow_query` и `forward_upstreams` хранятся в каталоге v2
+  (`T_ZONE_EXTRA`, chunked); multi-process роли подхватывают изменения при
+  периодическом `poll`.
+- Forward-зоны: TCP/DoT/DoH/DoQ выполняют upstream-резолюцию через
+  `spawn_blocking`/`block_in_place`; UDP и DNSCrypt-воркер ждут upstream до
+  таймаута (занят только этот воркер).
 - THP file-backed ограничен shmem/tmpfs (ext4 file-backed — no-op; на RX-арене удваивает RSS без выигрыша).
 - perf call-graph (dwarf) запрещён paranoid=2; только плоский cycles:u.
 - TCP event-loop после hot-path оптимизаций обгоняет thread-per-conn по qps (+16–23%) и p50 при меньшей памяти; выигрыш зависит от нагрузки и ядра.
@@ -284,7 +290,8 @@ dig @127.0.0.1 -p 5353 example.com. A +norecurse
   консервативные оценки, не SLA.
 - io_uring работает на уровне L3 только при поддержке `IORING_FEAT_NODROP`,
   иначе L2; epoll даёт сопоставимый qps, но с одной лишней копией на приём.
-- NSEC3 для secondary-зон не генерируется (primary-зоны: Opt-Out и ротация есть).
+- Для secondary-зон ключи не ротируются автоматически (NSEC3 генерируется;
+  primary-зоны: Opt-Out и ротация есть).
 - Резолвер: upstream DoH только HTTP/1.1; пул keep-alive соединений DoT/DoH
   (`pool_size`, по умолчанию 4), RRL по классам ответов есть, DNS Cookies нет.
 - Loom отсутствует; Miri — continue-on-error.
