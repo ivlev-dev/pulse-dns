@@ -756,11 +756,11 @@ impl OrderKey {
                 if written >= ORDER_KEY_BYTES {
                     break;
                 }
-                if byte == 0 {
-                    push_order_byte(&mut out, &mut written, 0);
+                if byte == 0xFF {
                     push_order_byte(&mut out, &mut written, 0xFF);
+                    push_order_byte(&mut out, &mut written, 0x01);
                 } else {
-                    push_order_byte(&mut out, &mut written, byte);
+                    push_order_byte(&mut out, &mut written, byte.saturating_add(1));
                 }
             }
             push_order_byte(&mut out, &mut written, 0);

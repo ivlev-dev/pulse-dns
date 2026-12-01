@@ -57,8 +57,18 @@
   round-robin (меньше contention на младших слотах).
 - **PageCache**: шардирование (16 шардов) для multi-process, single-process
   сохраняет один шард.
-- Замер `v2_read`: `full_lookup_ref_wide` ~1.19 µs → ~0.99 µs,
-  single-page warm lookup ~260 ns → ~182 ns, 0 allocs/op.
+- Замер `v2_read`: `full_lookup_ref_wide` ~1.19 µs → ~0.98 µs,
+  single-page warm lookup ~260 ns → ~177 ns, wide ~626 ns, 0 allocs/op.
+- `ResponseCacheKey`: ручные `Hash`/`Eq` по `qname_len`, без SipHash по
+  255-байтовому массиву.
+- `FileZoneView::lookup`: один reader на весь запрос, без `catalog.lock` и
+  клона `CatalogEntry`; `lookup_rrsig` — точный lookup по `subtype`.
+- `denial_index`: построение вне `Mutex` (double-checked), NXDOMAIN-всплески
+  больше не сериализуются на время полного скана.
+- Forward: ACL предвычисляется в `Arc<Acl>`, `has_forward` — `AtomicBool`,
+  без парсинга CIDR и лишнего `RwLock` на пакет.
+- `OrderKey`: исправлена монотонность для имён с `0x00`/`0xFF`
+  (escape `b+1`, `0xFF → 0xFF,0x01`); proptest снова зелёный.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

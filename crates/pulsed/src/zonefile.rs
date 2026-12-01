@@ -778,14 +778,10 @@ impl ZoneStore {
         let owner = name_to_rle(name).map_err(|error| error.to_string())?;
         self.stats.lookup();
         self.with_reader(&entry, |reader| {
-            let records = reader
-                .lookup_all(&owner, Rtype::RRSIG.as_u16())
+            let record = reader
+                .lookup(&owner, Rtype::RRSIG.as_u16(), covered.as_u16())
                 .map_err(|error| self.error("lookup RRSIG", &error))?;
-            let filtered: Vec<RrsetRecord> = records
-                .into_iter()
-                .filter(|record| record.subtype == covered.as_u16())
-                .collect();
-            Ok(merge_stored(filtered))
+            Ok(record.and_then(|record| merge_stored(vec![record])))
         })
     }
 
@@ -873,7 +869,7 @@ impl ZoneStore {
             .map(|entry| (entry.apex, entry.zone_seq))
     }
 
-    fn with_reader_parts<T>(
+    pub(crate) fn with_reader_parts<T>(
         &self,
         apex: NameRle,
         zone_seq: u32,
@@ -1335,6 +1331,7 @@ pub(crate) fn write_rrset(writer: &mut ParallelZone<'_>, rrset: &Rrset) -> Resul
 pub(crate) struct FileZoneView {
     store: Arc<ZoneStore>,
     origin: Name,
+    apex: NameRle,
     /// Слот зоны; версия для ключа кеша читается из головы живьём.
     zone_seq: u32,
     soa: Option<Rrset>,
@@ -1382,6 +1379,7 @@ impl FileZoneView {
         Ok(Self {
             store,
             origin: entry.origin.clone(),
+            apex: entry.apex,
             zone_seq: entry.zone_seq,
             soa,
             ns,
@@ -1405,6 +1403,56 @@ impl FileZoneView {
         rrset_from_stored(name, rr_type, &stored).ok()
     }
 
+    fn lookup_on(reader: &ZoneReader<'_>, name: &Name, rr_type: Rtype) -> Option<Rrset> {
+        let owner = name_to_rle(name).ok()?;
+        let stored = if rr_type == Rtype::RRSIG {
+            merge_stored(reader.lookup_all(&owner, Rtype::RRSIG.as_u16()).ok()?)?
+        } else {
+            let record = reader.lookup(&owner, rr_type.as_u16(), 0).ok()??;
+            StoredRrsetView {
+                ttl: record.ttl,
+                flags: record.flags,
+                rdata: record.rdata,
+            }
+        };
+        rrset_from_stored(name, rr_type, &stored).ok()
+    }
+
+    fn has_type_on(reader: &ZoneReader<'_>, name: &Name, rr_type: Rtype) -> bool {
+        let Ok(owner) = name_to_rle(name) else {
+            return false;
+        };
+        reader
+            .lookup_ref(&owner, rr_type.as_u16(), 0)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn node_on(reader: &ZoneReader<'_>, name: &Name) -> Option<NodeInfo> {
+        let owner = name_to_rle(name).ok()?;
+        reader.node(&owner).ok()
+    }
+
+    fn delegation_of_on(&self, reader: &ZoneReader<'_>, name: &Name) -> Option<Name> {
+        let mut current = Some(name.clone());
+        while let Some(candidate) = current {
+            if candidate == self.origin {
+                return None;
+            }
+            if !candidate.is_subdomain_of(&self.origin) {
+                return None;
+            }
+            if Self::has_type_on(reader, &candidate, Rtype::NS)
+                && !Self::has_type_on(reader, &candidate, Rtype::SOA)
+            {
+                return Some(candidate);
+            }
+            current = candidate.parent();
+        }
+        None
+    }
+
     fn node(&self, name: &Name) -> Option<NodeInfo> {
         self.store.node(&self.origin, name).ok().flatten()
     }
@@ -1416,23 +1464,6 @@ impl FileZoneView {
             .ok()
             .flatten()?;
         rrset_from_stored(name, Rtype::RRSIG, &stored).ok()
-    }
-
-    fn delegation_of(&self, name: &Name) -> Option<Name> {
-        let mut current = Some(name.clone());
-        while let Some(candidate) = current {
-            if candidate == self.origin {
-                return None;
-            }
-            if !candidate.is_subdomain_of(&self.origin) {
-                return None;
-            }
-            if self.is_delegation(&candidate) {
-                return Some(candidate);
-            }
-            current = candidate.parent();
-        }
-        None
     }
 
     /// Открывает читатель текущего снапшота зоны (каталог + голова).
@@ -1453,17 +1484,29 @@ impl FileZoneView {
     /// `None` — вызывающий использует линейный путь.
     fn denial_index(&self, kind: DenialKind, reader: &ZoneReader<'_>) -> Option<Arc<DenialIndex>> {
         let version = reader.version();
+        {
+            let guard = self
+                .denial_index
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = guard.as_ref()
+                && index.version == version
+                && index.kind == kind
+            {
+                return Some(Arc::clone(index));
+            }
+        }
+        let index = Arc::new(Self::build_denial_index(kind, reader)?);
         let mut guard = self
             .denial_index
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = guard.as_ref()
-            && index.version == version
-            && index.kind == kind
+        if let Some(existing) = guard.as_ref()
+            && existing.version == version
+            && existing.kind == kind
         {
-            return Some(Arc::clone(index));
+            return Some(Arc::clone(existing));
         }
-        let index = Arc::new(Self::build_denial_index(kind, reader)?);
         *guard = Some(Arc::clone(&index));
         Some(index)
     }
@@ -1765,42 +1808,47 @@ impl ZoneView for FileZoneView {
         if !name.is_subdomain_of(&self.origin) {
             return LookupOutcome::ZoneNotFound;
         }
-        if let Some(cut) = self.delegation_of(name) {
-            if &cut == name {
-                if rr_type == Rtype::DS {
-                    return self
-                        .lookup_stored(name, Rtype::DS)
-                        .map_or(LookupOutcome::NoData, LookupOutcome::Answer);
+        self.store
+            .with_reader_parts(self.apex, self.zone_seq, |reader| {
+                if let Some(cut) = self.delegation_of_on(reader, name) {
+                    if &cut == name {
+                        if rr_type == Rtype::DS {
+                            return Ok(Self::lookup_on(reader, name, Rtype::DS)
+                                .map_or(LookupOutcome::NoData, LookupOutcome::Answer));
+                        }
+                        let Some(ns) = Self::lookup_on(reader, name, Rtype::NS) else {
+                            return Ok(LookupOutcome::NoData);
+                        };
+                        return Ok(LookupOutcome::Delegation {
+                            ns,
+                            ds: Self::lookup_on(reader, name, Rtype::DS),
+                        });
+                    }
+                    return Ok(LookupOutcome::Referral);
                 }
-                let Some(ns) = self.lookup_stored(name, Rtype::NS) else {
-                    return LookupOutcome::NoData;
-                };
-                return LookupOutcome::Delegation {
-                    ns,
-                    ds: self.lookup_stored(name, Rtype::DS),
-                };
-            }
-            return LookupOutcome::Referral;
-        }
-        if let Some(rrset) = self.lookup_stored(name, rr_type) {
-            return LookupOutcome::Answer(rrset);
-        }
-        if rr_type != Rtype::CNAME
-            && let Some(cname) = self.lookup_stored(name, Rtype::CNAME)
-        {
-            let target = cname.rdatas().iter().find_map(|rdata| match rdata {
-                Rdata::Cname(target) => Some(target.clone()),
-                _ => None,
-            });
-            if let Some(target) = target {
-                return LookupOutcome::Cname(cname, target);
-            }
-        }
-        if self.node(name).is_some_and(|node| node.exists) {
-            LookupOutcome::NoData
-        } else {
-            LookupOutcome::NxDomain
-        }
+                if let Some(rrset) = Self::lookup_on(reader, name, rr_type) {
+                    return Ok(LookupOutcome::Answer(rrset));
+                }
+                if rr_type != Rtype::CNAME
+                    && let Some(cname) = Self::lookup_on(reader, name, Rtype::CNAME)
+                {
+                    let target = cname.rdatas().iter().find_map(|rdata| match rdata {
+                        Rdata::Cname(target) => Some(target.clone()),
+                        _ => None,
+                    });
+                    if let Some(target) = target {
+                        return Ok(LookupOutcome::Cname(cname, target));
+                    }
+                }
+                Ok(
+                    if Self::node_on(reader, name).is_some_and(|node| node.exists) {
+                        LookupOutcome::NoData
+                    } else {
+                        LookupOutcome::NxDomain
+                    },
+                )
+            })
+            .unwrap_or(LookupOutcome::NxDomain)
     }
 
     fn lookup_all_rrsig(&self, name: &Name, covered: Rtype) -> Vec<Rrset> {
@@ -1931,8 +1979,12 @@ impl ZoneView for FileZoneView {
         if name == &self.origin || !name.is_subdomain_of(&self.origin) {
             return false;
         }
-        self.lookup_stored(name, Rtype::NS).is_some()
-            && self.lookup_stored(name, Rtype::SOA).is_none()
+        self.store
+            .with_reader_parts(self.apex, self.zone_seq, |reader| {
+                Ok(Self::has_type_on(reader, name, Rtype::NS)
+                    && !Self::has_type_on(reader, name, Rtype::SOA))
+            })
+            .unwrap_or(false)
     }
 
     fn glue(&self, name: &Name) -> Vec<Rrset> {

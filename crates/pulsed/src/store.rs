@@ -7,6 +7,7 @@
 //! после коммита перечитывает apex SOA/NS; полной in-memory копии зон нет.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -60,10 +61,12 @@ pub(crate) struct UpdateZoneState {
 }
 
 /// Дополнительные настройки зоны, не входящие в каталог v2.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ZoneExtra {
     /// ACL клиентов, которым разрешены запросы к зоне (CIDR).
     pub allow_query: Vec<String>,
+    /// Предвычисленный ACL (пусто — разрешены все).
+    pub allow_query_acl: Option<Arc<pulse_tls::Acl>>,
     /// Upstream-адреса forward-зоны.
     pub forward_upstreams: Vec<String>,
 }
@@ -79,6 +82,8 @@ pub(crate) struct SharedZoneAdmin {
     zone_extra: RwLock<HashMap<Name, ZoneExtra>>,
     /// Готовые forward-резолверы для forward-зон.
     forwarders: RwLock<HashMap<Name, Arc<Resolver>>>,
+    /// Есть ли хотя бы одна forward-зона (быстрый гейт без `RwLock`).
+    has_forward: AtomicBool,
     engine: RwLock<Arc<QueryEngine>>,
     query_stats: Arc<QueryStats>,
     /// Кеш готовых ответов, общий для всех поколений движка.
@@ -155,6 +160,7 @@ impl SharedZoneAdmin {
             };
             let extra = ZoneExtra {
                 allow_query: entry.allow_query.clone(),
+                allow_query_acl: build_zone_acl(&entry.allow_query),
                 forward_upstreams: entry.forward_upstreams.clone(),
             };
             if kind_from_flags(entry.flags) != ZoneKind::Forward {
@@ -176,6 +182,7 @@ impl SharedZoneAdmin {
             zone_extra.insert(entry.origin.clone(), extra);
         }
         let engine = build_engine(&views, &query_stats, &response_cache);
+        let has_forward = !forwarders.is_empty();
         let update = crate::update::UpdateService::new(config, Arc::clone(&tsig_keys))
             .map_err(StoreError)?;
         Ok(Self {
@@ -184,6 +191,7 @@ impl SharedZoneAdmin {
             view_versions: RwLock::new(versions),
             zone_extra: RwLock::new(zone_extra),
             forwarders: RwLock::new(forwarders),
+            has_forward: AtomicBool::new(has_forward),
             engine: RwLock::new(engine),
             query_stats,
             response_cache,
@@ -223,6 +231,8 @@ impl SharedZoneAdmin {
     }
 
     fn set_extra(&self, origin: &Name, extra: &ZoneExtra) -> Result<(), AdminError> {
+        let mut extra = extra.clone();
+        extra.allow_query_acl = build_zone_acl(&extra.allow_query);
         if let Some(store) = &self.store
             && store
                 .zone_entry(origin)
@@ -256,14 +266,12 @@ impl SharedZoneAdmin {
         } else {
             forwarders.remove(origin);
         }
+        self.has_forward
+            .store(!forwarders.is_empty(), Ordering::Relaxed);
     }
 
     pub(crate) fn has_forward_zones(&self) -> bool {
-        !self
-            .forwarders
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.has_forward.load(Ordering::Relaxed)
     }
 
     fn forward_origin(&self, qname: NameRef<'_>) -> Option<Name> {
@@ -287,12 +295,7 @@ impl SharedZoneAdmin {
         _transport: pulse_server::Transport,
         source: Option<std::net::IpAddr>,
     ) -> Option<Vec<u8>> {
-        if self
-            .forwarders
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-        {
+        if !self.has_forward.load(Ordering::Relaxed) {
             return None;
         }
         let origin = if let Some(parsed) = MessageRef::decode_simple_edns(request) {
@@ -304,8 +307,12 @@ impl SharedZoneAdmin {
             self.forward_origin(NameRef::from_name(qname))?
         };
         let message = Message::decode(request, &DecodeLimits::default()).ok()?;
+        let extra = self.extra(&origin);
         if let Some(source) = source
-            && !allow_query_allows(&self.extra(&origin).allow_query, source)
+            && extra
+                .allow_query_acl
+                .as_ref()
+                .is_some_and(|acl| !acl.allows(source))
         {
             let mut response = Message::response(&message);
             response.set_rcode(Rcode::REFUSED);
@@ -825,10 +832,12 @@ impl SharedZoneAdmin {
             .zone_extra
             .write()
             .unwrap_or_else(PoisonError::into_inner) = extras;
+        let has_forward = !forwarders.is_empty();
         *self
             .forwarders
             .write()
             .unwrap_or_else(PoisonError::into_inner) = forwarders;
+        self.has_forward.store(has_forward, Ordering::Relaxed);
         let engine = build_engine(&views, &self.query_stats, &self.response_cache);
         *self.views.write().unwrap_or_else(PoisonError::into_inner) = views;
         *self
@@ -1253,16 +1262,19 @@ impl ZoneEdit for WriterEdit<'_, '_> {
     }
 }
 
-fn allow_query_allows(allow_query: &[String], source: std::net::IpAddr) -> bool {
+fn build_zone_acl(allow_query: &[String]) -> Option<Arc<pulse_tls::Acl>> {
     if allow_query.is_empty() {
-        return true;
+        return None;
     }
-    pulse_tls::Acl::from_cidrs(allow_query).is_ok_and(|acl| acl.allows(source))
+    Some(Arc::new(
+        pulse_tls::Acl::from_cidrs(allow_query).unwrap_or_else(|_| pulse_tls::Acl::deny_all()),
+    ))
 }
 
 fn extra_from_entry(entry: &ZoneEntry) -> ZoneExtra {
     ZoneExtra {
         allow_query: entry.allow_query.clone(),
+        allow_query_acl: build_zone_acl(&entry.allow_query),
         forward_upstreams: entry.forward_upstreams.clone(),
     }
 }

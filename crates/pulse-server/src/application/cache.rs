@@ -1,7 +1,7 @@
 //! Кеш готовых wire-ответов для статичных зон.
 //!
 //! Ключ включает идентичность зоны (`zone_seq` + опубликованная версия),
-//! исходную (0x20-совместимую) wire-форму `QNAME`, `QTYPE`/`QCLASS`, биты
+//! каноническую wire-форму `QNAME`, `QTYPE`/`QCLASS`, биты
 //! `DO`/`CD`/`RD`, согласованный EDNS payload и транспорт. Значение — полный
 //! wire-ответ с `ID = 0`; при выдаче патчатся только два байта идентификатора,
 //! поэтому `TTL` остаются авторскими и не декрементируются.
@@ -12,6 +12,7 @@
 //! [`ResponseCache::invalidate_zone`] при пересборке view зоны.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -101,7 +102,7 @@ pub enum CachedOutcome {
 /// Ключ кеша готового ответа.
 ///
 /// Конструируется движком; поля непрозрачны для вызывающего.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct ResponseCacheKey {
     zone_seq: u64,
     zone_version: u64,
@@ -115,6 +116,38 @@ pub struct ResponseCacheKey {
     edns_payload: Option<u16>,
     transport: Transport,
 }
+
+impl Hash for ResponseCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.zone_seq.hash(state);
+        self.zone_version.hash(state);
+        self.qname().hash(state);
+        self.qtype.hash(state);
+        self.qclass.hash(state);
+        self.dnssec_ok.hash(state);
+        self.checking_disabled.hash(state);
+        self.recursion_desired.hash(state);
+        self.edns_payload.hash(state);
+        self.transport.hash(state);
+    }
+}
+
+impl PartialEq for ResponseCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.zone_seq == other.zone_seq
+            && self.zone_version == other.zone_version
+            && self.qname() == other.qname()
+            && self.qtype == other.qtype
+            && self.qclass == other.qclass
+            && self.dnssec_ok == other.dnssec_ok
+            && self.checking_disabled == other.checking_disabled
+            && self.recursion_desired == other.recursion_desired
+            && self.edns_payload == other.edns_payload
+            && self.transport == other.transport
+    }
+}
+
+impl Eq for ResponseCacheKey {}
 
 impl ResponseCacheKey {
     /// Собирает ключ из идентичности зоны и параметров запроса.
