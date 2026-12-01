@@ -82,6 +82,7 @@ pub struct RrsetRef<'a> {
     rr_type: Rtype,
     class: Rclass,
     ttl: Ttl,
+    flags: u16,
     source: RrsetSource<'a>,
 }
 
@@ -94,6 +95,7 @@ impl<'a> RrsetRef<'a> {
             rr_type: rrset.rr_type(),
             class: rrset.class(),
             ttl: rrset.ttl(),
+            flags: 0,
             source: RrsetSource::Owned(rrset),
         }
     }
@@ -110,11 +112,25 @@ impl<'a> RrsetRef<'a> {
         ttl: Ttl,
         payload: &'a [u8],
     ) -> Self {
+        Self::from_wire_with_flags(owner, rr_type, class, ttl, 0, payload)
+    }
+
+    /// Представление payload'а зоны v2 с флагами хранимого RRset.
+    #[must_use]
+    pub const fn from_wire_with_flags(
+        owner: NameRef<'a>,
+        rr_type: Rtype,
+        class: Rclass,
+        ttl: Ttl,
+        flags: u16,
+        payload: &'a [u8],
+    ) -> Self {
         Self {
             owner,
             rr_type,
             class,
             ttl,
+            flags,
             source: RrsetSource::Wire(payload),
         }
     }
@@ -141,6 +157,12 @@ impl<'a> RrsetRef<'a> {
     #[must_use]
     pub const fn ttl(self) -> Ttl {
         self.ttl
+    }
+
+    /// Флаги хранимого RRset (`RR_FLAG_*`).
+    #[must_use]
+    pub const fn flags(self) -> u16 {
+        self.flags
     }
 
     /// Число записей.

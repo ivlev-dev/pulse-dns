@@ -2297,6 +2297,30 @@ fn record_from_value<P: PageIo + ?Sized>(
     key: &Key,
     value: DecodedValue<'_>,
 ) -> Result<Option<RrsetRecord>, ParallelError> {
+    let name = NameRle::from_validated(key.owner_bytes()).ok_or(ParallelError::Corrupt {
+        kind: crate::parallel::error::V2CorruptKind::Bounds,
+        page: None,
+    })?;
+    record_from_value_parts(
+        tree,
+        io,
+        version,
+        &name,
+        key.rr_type(),
+        key.subtype(),
+        value,
+    )
+}
+
+fn record_from_value_parts<P: PageIo + ?Sized>(
+    tree: &ZoneTree,
+    io: &P,
+    version: u64,
+    name: &NameRle,
+    rr_type: u16,
+    subtype: u16,
+    value: DecodedValue<'_>,
+) -> Result<Option<RrsetRecord>, ParallelError> {
     let DecodedValue::Rrset {
         value: leaf,
         payload,
@@ -2312,14 +2336,10 @@ fn record_from_value<P: PageIo + ?Sized>(
         ValueKind::Overflow => overflow_rdata(tree, io, version, &leaf)?,
         ValueKind::Node => return Ok(None),
     };
-    let name = NameRle::from_validated(key.owner_bytes()).ok_or(ParallelError::Corrupt {
-        kind: crate::parallel::error::V2CorruptKind::Bounds,
-        page: None,
-    })?;
     Ok(Some(RrsetRecord {
-        name,
-        rr_type: key.rr_type(),
-        subtype: key.subtype(),
+        name: *name,
+        rr_type,
+        subtype,
         ttl: leaf.ttl,
         flags: leaf.flags,
         rdata,
@@ -2555,25 +2575,32 @@ impl ZoneReader<'_> {
         rr_type: u16,
         subtype: u16,
     ) -> Result<Option<RrsetRecord>, ParallelError> {
-        let entry = match self.store.node_cache() {
-            Some(cache) => {
-                self.tree
-                    .lookup_cached(&self.io, cache, self.version(), name, rr_type, subtype)
-            }
+        let value = match self.store.node_cache() {
+            Some(cache) => self.tree.lookup_value_cached(
+                &self.io,
+                cache,
+                self.version(),
+                name,
+                rr_type,
+                subtype,
+            ),
             None => self
                 .tree
-                .lookup(&self.io, self.version(), name, rr_type, subtype),
+                .lookup(&self.io, self.version(), name, rr_type, subtype)
+                .map(|entry| entry.map(|entry| entry.value)),
         }
         .map_err(|error| tree_error(&self.io, error))?;
-        let Some(entry) = entry else {
+        let Some(value) = value else {
             return Ok(None);
         };
-        record_from_value(
+        record_from_value_parts(
             &self.tree,
             &self.io,
             self.version(),
-            &entry.key,
-            entry.value,
+            name,
+            rr_type,
+            subtype,
+            value,
         )
         .map_err(|error| self.io.take_error().unwrap_or(error))
     }
@@ -2594,20 +2621,22 @@ impl ZoneReader<'_> {
         rr_type: u16,
         subtype: u16,
     ) -> Result<Option<RrsetRef<'_>>, ParallelError> {
-        let entry = match self.store.node_cache() {
-            Some(cache) => {
-                self.tree
-                    .lookup_cached(&self.io, cache, self.version(), name, rr_type, subtype)
-            }
+        let value = match self.store.node_cache() {
+            Some(cache) => self.tree.lookup_value_cached(
+                &self.io,
+                cache,
+                self.version(),
+                name,
+                rr_type,
+                subtype,
+            ),
             None => self
                 .tree
-                .lookup(&self.io, self.version(), name, rr_type, subtype),
+                .lookup(&self.io, self.version(), name, rr_type, subtype)
+                .map(|entry| entry.map(|entry| entry.value)),
         }
         .map_err(|error| tree_error(&self.io, error))?;
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
-        let DecodedValue::Rrset { value, payload } = entry.value else {
+        let Some(DecodedValue::Rrset { value, payload }) = value else {
             return Ok(None);
         };
         if value.kind == ValueKind::Node {
@@ -2625,16 +2654,10 @@ impl ZoneReader<'_> {
         } else {
             payload
         };
-        // Имя/тип уже провалидированы при разборе ключа страницы.
-        let name =
-            NameRle::from_validated(entry.key.owner_bytes()).ok_or(ParallelError::Corrupt {
-                kind: crate::parallel::error::V2CorruptKind::Bounds,
-                page: None,
-            })?;
         Ok(Some(RrsetRef {
-            name,
-            rr_type: entry.key.rr_type(),
-            subtype: entry.key.subtype(),
+            name: *name,
+            rr_type,
+            subtype,
             ttl: value.ttl,
             flags: value.flags,
             value,

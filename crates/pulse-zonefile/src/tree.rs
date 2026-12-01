@@ -416,6 +416,43 @@ impl BTree {
         }))
     }
 
+    /// Точный поиск значения без материализации найденного ключа.
+    ///
+    /// `target` уже содержит `(owner, type, subtype)`, поэтому вызывающий
+    /// может восстановить их из аргументов и не платить за `key_at`.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` — повреждённое дерево; ошибки [`PageIo`].
+    pub fn lookup_value_cached<'a, P: PageIo + ?Sized>(
+        &self,
+        io: &'a P,
+        cache: &PageCache,
+        txn: u64,
+        target: &Key,
+    ) -> Result<Option<DecodedValue<'a>>, ZoneFileError> {
+        if self.root == 0 {
+            return Ok(None);
+        }
+        let order = OrderKey::of_key(target);
+        if self.level == 1 {
+            let leaf = cache.leaf(io, self.root, txn)?;
+            let (position, equal) = leaf.lower_bound_match_with_order(target, &order)?;
+            if position >= leaf.len() || !equal {
+                return Ok(None);
+            }
+            return leaf.value(position).map(Some);
+        }
+        let Some(leaf) = self.find_leaf_cached(io, cache, txn, target, &order)? else {
+            return Ok(None);
+        };
+        let (position, equal) = leaf.lower_bound_match_with_order(target, &order)?;
+        if position >= leaf.len() || !equal {
+            return Ok(None);
+        }
+        leaf.value(position).map(Some)
+    }
+
     /// Первое имя строго после `after` (`None` — первое) через `PageCache`.
     ///
     /// Ключи промежуточных узлов не материализуются: спуск идёт по
@@ -2413,6 +2450,28 @@ impl ZoneTree {
         }
         let key = Key::new(name, rr_type, CLASS_IN, subtype)?;
         self.tree.lookup_cached(io, cache, txn, &key)
+    }
+
+    /// Точный `lookup` значения без материализации найденного ключа.
+    ///
+    /// # Errors
+    ///
+    /// `WrongAccessor` — `RRSIG` с `subtype = 0`; `Corrupt` — повреждённое
+    /// дерево; ошибки [`PageIo`].
+    pub fn lookup_value_cached<'a, P: PageIo + ?Sized>(
+        &self,
+        io: &'a P,
+        cache: &PageCache,
+        txn: u64,
+        name: &NameRle,
+        rr_type: u16,
+        subtype: u16,
+    ) -> Result<Option<DecodedValue<'a>>, ZoneFileError> {
+        if rr_type == T_RRSIG && subtype == 0 {
+            return Err(ZoneFileError::WrongAccessor);
+        }
+        let key = Key::new(name, rr_type, CLASS_IN, subtype)?;
+        self.tree.lookup_value_cached(io, cache, txn, &key)
     }
 
     /// Все `RRset`'ы `(name, type)` по возрастанию `subtype` (§12.5).

@@ -545,7 +545,7 @@ impl QueryEngine {
             return None;
         }
         let identity = zone.cache_identity()?;
-        let qname = request.raw_qname()?;
+        let qname = request.qname()?.as_wire();
         let edns_payload = request
             .edns()
             .map(|edns| negotiated_payload_size(edns.udp_payload_size()));
@@ -1973,7 +1973,12 @@ fn resolve_fast<'s: 'b, 'b, 'r: 'b>(
             return Some(ResolveOutcome::Done);
         }
 
-        match snapshot.lookup_ref(current, qtype) {
+        let direct = if visited_len == 0 && current.as_wire() == qname.as_wire() {
+            snapshot.lookup_ref_after_delegation(current, qtype, None)
+        } else {
+            snapshot.lookup_ref(current, qtype)
+        };
+        match direct {
             LookupOutcomeRef::Answer(rrset) => {
                 plan.push(FastAnswer {
                     owner: current,

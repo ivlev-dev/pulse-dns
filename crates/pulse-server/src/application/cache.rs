@@ -194,6 +194,14 @@ impl ResponseCacheKey {
     }
 }
 
+fn patch_qname_case(response: &mut [u8], qname: &[u8]) -> Option<()> {
+    let start = 12_usize;
+    let end = start.checked_add(qname.len())?;
+    let dst = response.get_mut(start..end)?;
+    dst.copy_from_slice(qname);
+    Some(())
+}
+
 fn fnv(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= u64::from(*byte);
@@ -385,6 +393,9 @@ impl ResponseCache {
         let mut value = response.to_vec();
         if let Some(id) = value.get_mut(..2) {
             id.fill(0);
+        }
+        if value.len() >= 12 && patch_qname_case(&mut value, key.qname()).is_none() {
+            return;
         }
         let charge = ResponseCacheKey::charge() + value.len() + OUTCOME_PREFIX + ENTRY_OVERHEAD;
         if charge > self.max_bytes_per_shard {

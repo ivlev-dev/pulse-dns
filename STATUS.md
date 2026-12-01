@@ -47,6 +47,19 @@
 
 ## Оптимизация горячего пути (выполнено)
 
+- **Response cache**: ключ по каноническому QNAME, вопрос в сохранённом ответе
+  канонизируется; 0x20-клиенты больше не плодят промахи и мусорные записи.
+- **Delegation**: `lookup_ref_after_delegation` использует уже найденный cut,
+  `NS+SOA` проверка short-circuit (один lookup для обычных предков).
+- **Zonefile lookup**: `lookup_value_cached` не материализует `Key` на попадании;
+  `ZoneReader::lookup_ref` не пересобирает `NameRle`.
+- **Reader/pin**: PID кешируется в `OnceLock`, слоты читателей распределяются
+  round-robin (меньше contention на младших слотах).
+- **PageCache**: шардирование (16 шардов) для multi-process, single-process
+  сохраняет один шард.
+- Замер `v2_read`: `full_lookup_ref_wide` ~1.19 µs → ~0.99 µs,
+  single-page warm lookup ~260 ns → ~182 ns, 0 allocs/op.
+
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.
   **0 аллокаций** на ответ (unsigned/signed/referral/ANY/EDNS); DNAME (синтез `CNAME` в стековом буфере),

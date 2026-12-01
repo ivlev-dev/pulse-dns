@@ -5488,10 +5488,15 @@ fn make_caches(entries: usize, multi_process: bool) -> (Option<PageCacheV2>, Opt
     }
     (
         Some(PageCacheV2::with_capacity(entries)),
-        Some(PageCache::with_capacity_generation_aware(
+        Some(PageCache::with_capacity_generation_aware_shards(
             PAGE_SIZE_V2,
             entries,
             multi_process,
+            if multi_process {
+                crate::cache::CACHE_SHARDS
+            } else {
+                1
+            },
         )),
     )
 }

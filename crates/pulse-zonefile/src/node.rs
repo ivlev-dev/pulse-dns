@@ -3329,6 +3329,34 @@ impl<'a> NodeRef<'a> {
         self.bound_by_order(target, order, false, true)
     }
 
+    /// `lower_bound` + признак равенства без материализации найденного ключа.
+    ///
+    /// # Errors
+    ///
+    /// `Corrupt` — недостижимо после валидации.
+    pub(crate) fn lower_bound_match_with_order(
+        &self,
+        target: &Key,
+        order: &OrderKey,
+    ) -> Result<(usize, bool), ZoneFileError> {
+        if self.len() < ORDER_KEY_MIN_ITEMS {
+            let mut matched_order = Ordering::Greater;
+            let index = self.bound_by(
+                |bytes, name_len| {
+                    let order = compare_raw_to_key_len(bytes, name_len, target);
+                    if order != Ordering::Less {
+                        matched_order = order;
+                    }
+                    Ok(order)
+                },
+                false,
+            )?;
+            return Ok((index, matched_order == Ordering::Equal));
+        }
+        self.bound_by_order(target, order, false, false)
+            .map(|(index, _, equal)| (index, equal))
+    }
+
     /// Первый индекс с `key > target`.
     ///
     /// # Errors

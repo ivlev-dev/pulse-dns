@@ -21,6 +21,20 @@ pub trait ZoneSnapshot {
     /// Точный поиск без композиции.
     fn lookup_ref<'a>(&'a self, name: NameRef<'a>, rtype: Rtype) -> LookupOutcomeRef<'a>;
 
+    /// Точный поиск, когда delegation для `name` уже вычислен.
+    ///
+    /// `cut` — ближайший cut выше `name` (`None` — делегирования нет).
+    /// Адаптеры могут пропустить повторный обход предков.
+    fn lookup_ref_after_delegation<'a>(
+        &'a self,
+        name: NameRef<'a>,
+        rtype: Rtype,
+        cut: Option<NameRef<'a>>,
+    ) -> LookupOutcomeRef<'a> {
+        let _ = cut;
+        self.lookup_ref(name, rtype)
+    }
+
     /// `SOA` apex.
     fn soa_ref(&self) -> Option<RrsetRef<'_>>;
 

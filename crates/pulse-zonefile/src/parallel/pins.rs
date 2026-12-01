@@ -12,8 +12,8 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 
 use crate::parallel::consts::{NO_VERSION, READER_PINS};
 use crate::parallel::coord::{ProcessIdentity, SharedCoord, self_identity};
@@ -85,6 +85,13 @@ pub struct PinTable {
     slots: Box<[PinSlot]>,
     token_seq: AtomicU64,
     overflow_total: AtomicU64,
+    next_slot: AtomicUsize,
+}
+
+static PROCESS_ID: OnceLock<u64> = OnceLock::new();
+
+fn process_id() -> u64 {
+    *PROCESS_ID.get_or_init(|| u64::from(std::process::id()))
 }
 
 impl PinTable {
@@ -110,6 +117,7 @@ impl PinTable {
             slots: vec.into_boxed_slice(),
             token_seq: AtomicU64::new(1),
             overflow_total: AtomicU64::new(0),
+            next_slot: AtomicUsize::new(0),
         })
     }
 
@@ -127,13 +135,16 @@ impl PinTable {
 
     fn register(&self) -> Result<(usize, u64), ParallelError> {
         let incarnation = self.token_seq.fetch_add(1, Ordering::AcqRel);
-        let pid = u64::from(std::process::id());
-        let token = (pid << 32) | (incarnation & 0xFFFF_FFFF);
-        for (index, slot) in self.slots.iter().enumerate() {
-            if slot
-                .owner_token
-                .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+        let token = (process_id() << 32) | (incarnation & 0xFFFF_FFFF);
+        let len = self.slots.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len.max(1);
+        for offset in 0..len {
+            let index = (start + offset) % len;
+            if let Some(slot) = self.slots.get(index)
+                && slot
+                    .owner_token
+                    .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 return Ok((index, token));
             }

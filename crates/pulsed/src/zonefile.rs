@@ -1998,6 +1998,63 @@ impl FileZoneSnapshot<'_, '_> {
         }
         None
     }
+
+    fn lookup_ref_with_cut<'a>(
+        &'a self,
+        name: NameRef<'a>,
+        rtype: Rtype,
+        cut: Option<NameRef<'a>>,
+    ) -> LookupOutcomeRef<'a> {
+        if !name.is_subdomain_of_name(&self.view.origin) {
+            return LookupOutcomeRef::ZoneNotFound;
+        }
+        if rtype == Rtype::RRSIG {
+            return LookupOutcomeRef::Unsupported;
+        }
+        if let Some(cut) = cut {
+            if cut.as_wire() != name.as_wire() {
+                return LookupOutcomeRef::Referral;
+            }
+            if rtype == Rtype::DS {
+                return match self.stored_ref(cut, Rtype::DS) {
+                    Some(ds) => LookupOutcomeRef::Answer(ds),
+                    None => LookupOutcomeRef::NoData,
+                };
+            }
+            let ns = self.stored_ref(cut, Rtype::NS);
+            let ds = self.stored_ref(cut, Rtype::DS);
+            return match ns {
+                Some(ns) => LookupOutcomeRef::Delegation { ns, ds },
+                None => LookupOutcomeRef::Referral,
+            };
+        }
+        match stored_lookup_ref(self.reader, name, rtype, 0) {
+            RefLookup::Found(rrset) => return LookupOutcomeRef::Answer(rrset),
+            RefLookup::Unsupported => return LookupOutcomeRef::Unsupported,
+            RefLookup::Absent => {}
+        }
+        if rtype != Rtype::CNAME {
+            match stored_lookup_ref(self.reader, name, Rtype::CNAME, 0) {
+                RefLookup::Found(cname) => {
+                    let Some(pulse_server::RdataRef::Wire { bytes, .. }) = cname.first_record()
+                    else {
+                        return LookupOutcomeRef::Unsupported;
+                    };
+                    let Ok(target) = NameRef::from_wire(bytes) else {
+                        return LookupOutcomeRef::Unsupported;
+                    };
+                    return LookupOutcomeRef::Cname(cname, target);
+                }
+                RefLookup::Unsupported => return LookupOutcomeRef::Unsupported,
+                RefLookup::Absent => {}
+            }
+        }
+        if self.node_exists_ref(name) {
+            LookupOutcomeRef::NoData
+        } else {
+            LookupOutcomeRef::NxDomain
+        }
+    }
 }
 
 /// Заимствованный поиск RRset по точному ключу `(owner, type, subtype)`.
@@ -2025,11 +2082,12 @@ fn stored_lookup_ref<'s: 'b, 'b>(
             if stored.value.kind != ValueKind::Inline && !overflow {
                 return RefLookup::Unsupported;
             }
-            RefLookup::Found(ServerRrsetRef::from_wire(
+            RefLookup::Found(ServerRrsetRef::from_wire_with_flags(
                 name,
                 rr_type,
                 Rclass::IN,
                 Ttl::from_wire(stored.ttl),
+                stored.flags,
                 stored.payload,
             ))
         }
@@ -2119,59 +2177,17 @@ impl ServerZoneSnapshot for FileZoneSnapshot<'_, '_> {
     }
 
     fn lookup_ref<'a>(&'a self, name: NameRef<'a>, rtype: Rtype) -> LookupOutcomeRef<'a> {
-        if !name.is_subdomain_of_name(&self.view.origin) {
-            return LookupOutcomeRef::ZoneNotFound;
-        }
-        // v2 хранит RRSIG по подтипу (`type covered`); запрос `QTYPE = RRSIG`
-        // требует слияния всех подтипов — это делает полный путь.
-        if rtype == Rtype::RRSIG {
-            return LookupOutcomeRef::Unsupported;
-        }
+        let cut = self.delegation_of_ref(name);
+        self.lookup_ref_with_cut(name, rtype, cut)
+    }
 
-        if let Some(cut) = self.delegation_of_ref(name) {
-            if cut.as_wire() != name.as_wire() {
-                return LookupOutcomeRef::Referral;
-            }
-            if rtype == Rtype::DS {
-                return match self.stored_ref(cut, Rtype::DS) {
-                    Some(ds) => LookupOutcomeRef::Answer(ds),
-                    None => LookupOutcomeRef::NoData,
-                };
-            }
-            let ns = self.stored_ref(cut, Rtype::NS);
-            let ds = self.stored_ref(cut, Rtype::DS);
-            return match ns {
-                Some(ns) => LookupOutcomeRef::Delegation { ns, ds },
-                None => LookupOutcomeRef::Referral,
-            };
-        }
-
-        match stored_lookup_ref(self.reader, name, rtype, 0) {
-            RefLookup::Found(rrset) => return LookupOutcomeRef::Answer(rrset),
-            RefLookup::Unsupported => return LookupOutcomeRef::Unsupported,
-            RefLookup::Absent => {}
-        }
-        if rtype != Rtype::CNAME {
-            match stored_lookup_ref(self.reader, name, Rtype::CNAME, 0) {
-                RefLookup::Found(cname) => {
-                    let Some(pulse_server::RdataRef::Wire { bytes, .. }) = cname.first_record()
-                    else {
-                        return LookupOutcomeRef::Unsupported;
-                    };
-                    let Ok(target) = NameRef::from_wire(bytes) else {
-                        return LookupOutcomeRef::Unsupported;
-                    };
-                    return LookupOutcomeRef::Cname(cname, target);
-                }
-                RefLookup::Unsupported => return LookupOutcomeRef::Unsupported,
-                RefLookup::Absent => {}
-            }
-        }
-        if self.node_exists_ref(name) {
-            LookupOutcomeRef::NoData
-        } else {
-            LookupOutcomeRef::NxDomain
-        }
+    fn lookup_ref_after_delegation<'a>(
+        &'a self,
+        name: NameRef<'a>,
+        rtype: Rtype,
+        cut: Option<NameRef<'a>>,
+    ) -> LookupOutcomeRef<'a> {
+        self.lookup_ref_with_cut(name, rtype, cut)
     }
 
     fn soa_ref(&self) -> Option<ServerRrsetRef<'_>> {

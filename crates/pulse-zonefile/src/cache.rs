@@ -78,6 +78,8 @@ struct CacheEntry {
 }
 
 const WAYS: usize = 4;
+/// Число независимых шардов: снижает конкуренцию `RwLock` на read-path.
+pub(crate) const CACHE_SHARDS: usize = 16;
 
 /// Повторы, если генерация страницы сменилась между чтением образа и ключом
 /// (переиспользование номера другим процессом).
@@ -102,7 +104,7 @@ pub struct PageCache {
     /// Ключ в multi: `(page_no, generation, snapshot)`; в single —
     /// `(page_no, page_txn)` (прежняя семантика без регрессий).
     generation_aware: bool,
-    entries: RwLock<Vec<CacheSet>>,
+    shards: Box<[RwLock<Vec<CacheSet>>]>,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -151,14 +153,30 @@ impl PageCache {
         capacity: usize,
         generation_aware: bool,
     ) -> Self {
+        Self::with_capacity_generation_aware_shards(page_size, capacity, generation_aware, 1)
+    }
+
+    /// Кеш с явным числом шардов.
+    #[must_use]
+    pub fn with_capacity_generation_aware_shards(
+        page_size: u32,
+        capacity: usize,
+        generation_aware: bool,
+        shards: usize,
+    ) -> Self {
         let capacity = capacity.max(1);
         let ways = capacity.min(WAYS);
+        let shards = shards.max(1);
+        let total_sets = capacity.div_ceil(ways).max(1);
+        let per_shard = total_sets.div_ceil(shards).max(1);
         Self {
             page_size,
             capacity,
             ways,
             generation_aware,
-            entries: RwLock::new(vec![CacheSet::default(); capacity.div_ceil(ways)]),
+            shards: (0..shards)
+                .map(|_| RwLock::new(vec![CacheSet::default(); per_shard]))
+                .collect(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
@@ -175,11 +193,17 @@ impl PageCache {
     /// Текущие метрики.
     #[must_use]
     pub fn stats(&self) -> CacheStats {
-        let entries = self.entries.read().map_or(0, |sets| {
-            sets.iter()
-                .map(|set| set.ways.iter().filter(|way| way.is_some()).count())
-                .sum()
-        });
+        let entries = self
+            .shards
+            .iter()
+            .map(|shard| {
+                shard.read().map_or(0, |sets| {
+                    sets.iter()
+                        .map(|set| set.ways.iter().filter(|way| way.is_some()).count())
+                        .sum()
+                })
+            })
+            .sum();
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -204,20 +228,27 @@ impl PageCache {
     /// Оценка памяти, занятой метаданными кеша (без `Arc`-оверхеда).
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
-        let Ok(sets) = self.entries.read() else {
-            return 0;
-        };
-        sets.iter()
-            .flat_map(|set| set.ways.iter().flatten())
-            .map(|entry| std::mem::size_of::<CacheEntry>() + entry.meta.heap_bytes())
+        self.shards
+            .iter()
+            .map(|shard| {
+                let Ok(sets) = shard.read() else {
+                    return 0;
+                };
+                sets.iter()
+                    .flat_map(|set| set.ways.iter().flatten())
+                    .map(|entry| std::mem::size_of::<CacheEntry>() + entry.meta.heap_bytes())
+                    .sum()
+            })
             .sum()
     }
 
     /// Полностью очищает кеш (используется при смене снапшота/бенчмарками).
     pub fn clear(&self) {
-        if let Ok(mut entries) = self.entries.write() {
-            for set in entries.iter_mut() {
-                set.ways = std::array::from_fn(|_| None);
+        for shard in &self.shards {
+            if let Ok(mut sets) = shard.write() {
+                for set in sets.iter_mut() {
+                    set.ways = std::array::from_fn(|_| None);
+                }
             }
         }
     }
@@ -366,8 +397,17 @@ impl PageCache {
         }
     }
 
+    fn shard_for(&self, page_no: u32) -> Option<&RwLock<Vec<CacheSet>>> {
+        let len = self.shards.len();
+        if len <= 1 {
+            return self.shards.first();
+        }
+        let index = ((page_no.wrapping_mul(0x85EB_CA6B) >> 16) as usize) % len;
+        self.shards.get(index)
+    }
+
     fn lookup_entry(&self, key: CacheKey) -> Option<Arc<CacheEntry>> {
-        let sets = self.entries.read().ok()?;
+        let sets = self.shard_for(key.page_no)?.read().ok()?;
         let set = sets.get(Self::set_index_for(key.page_no, sets.len()))?;
         let entry = set.ways.iter().flatten().find(|entry| {
             entry.meta.page_no == key.page_no
@@ -384,7 +424,10 @@ impl PageCache {
     }
 
     fn insert(&self, key: CacheKey, meta: Arc<NodeMeta>) {
-        let Ok(mut sets) = self.entries.write() else {
+        let Some(shard) = self.shard_for(key.page_no) else {
+            return;
+        };
+        let Ok(mut sets) = shard.write() else {
             return;
         };
         let set_count = sets.len().max(1);

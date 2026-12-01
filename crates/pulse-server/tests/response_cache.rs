@@ -105,7 +105,7 @@ fn hit_is_byte_identical_and_ttl_not_decremented() {
 }
 
 #[test]
-fn qname_case_is_part_of_key() {
+fn qname_case_is_not_part_of_key() {
     let cache = cache(64);
     let cached = cached_engine(common::example_zone(), Arc::clone(&cache));
     let fresh = common::engine_for(common::example_zone());
@@ -127,13 +127,15 @@ fn qname_case_is_part_of_key() {
         respond(&fresh, &upper, Transport::Udp).expect("fresh")
     );
 
-    // Оба варианта — отдельные записи; первые запросы были промахами.
+    // Регистр QNAME не входит в ключ: second request — hit, а ответ
+    // сохраняет регистр текущего запроса.
     let after_inserts = cache.metrics();
-    assert_eq!(after_inserts.inserts, 2, "{after_inserts:?}");
+    assert_eq!(after_inserts.inserts, 1, "{after_inserts:?}");
+    assert_eq!(after_inserts.hits, 1, "{after_inserts:?}");
     let _ = respond(&cached, &lower, Transport::Udp).expect("lower hit");
     let _ = respond(&cached, &upper, Transport::Udp).expect("upper hit");
     let metrics = cache.metrics();
-    assert_eq!(metrics.hits, 2, "{metrics:?}");
+    assert_eq!(metrics.hits, 3, "{metrics:?}");
 }
 
 #[test]
