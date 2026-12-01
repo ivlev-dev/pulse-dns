@@ -150,8 +150,13 @@ impl Server {
             // `all`-процесс или REST `/sign`, иначе два процесса конкурируют
             // за lease и пишут одновременно.
             if role == Role::All {
-                let signed =
-                    store::sign_configured_zones(store, &dnssec).map_err(ServerError::Store)?;
+                let allow_missing = config
+                    .secondary_zones
+                    .iter()
+                    .filter_map(|zone| pulse_dns::Name::parse(&zone.origin).ok())
+                    .collect();
+                let signed = store::sign_configured_zones(store, &dnssec, &allow_missing)
+                    .map_err(ServerError::Store)?;
                 if signed > 0 {
                     crate::logging::info(
                         "dnssec",

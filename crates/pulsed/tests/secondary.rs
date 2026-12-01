@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pulse_dns::{
-    DecodeLimits, EncodeOptions, Message, Name, Question, Rclass, Rcode, Rdata, Record, Rtype,
-    Serial, SoaData, Ttl,
+    DecodeLimits, Edns, EncodeOptions, Message, Name, Question, Rclass, Rcode, Rdata, Record,
+    Rtype, Serial, SoaData, Ttl,
 };
+use pulse_dnssec::{Algorithm, NoopAudit, PrivateKey, write_key_pair};
 use pulse_transfer::{IxfrClient, IxfrOutcome, TransferLimits, TsigAlgorithm, TsigKey};
 use pulsed::config::{
-    Config, Durability, SecondaryZoneConfig, TcpConfig, TransferSettings, TsigKeyConfig,
+    Config, DnssecDenial, DnssecKeyConfig, DnssecKeyRole, DnssecZoneConfig, Durability,
+    SecondaryZoneConfig, TcpConfig, TransferSettings, TsigKeyConfig,
 };
 use pulsed::server::{ApiOptions, Server};
 
@@ -673,4 +675,103 @@ fn bootstrap_false_waits_for_notify() {
 
     pair.secondary.shutdown().expect("secondary shutdown");
     pair.primary.shutdown().expect("primary shutdown");
+}
+
+fn dns_query_do(server: &Server, qname: &str, qtype: Rtype) -> Message {
+    let address = server.udp_addr().expect("server has UDP address");
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("client socket");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    let mut query = Message::query(0x4243, Question::new(name(qname), qtype, Rclass::IN));
+    query.set_edns(Some(Edns::new(1232).with_dnssec_ok(true)));
+    let bytes = query
+        .encode(&EncodeOptions::compressed())
+        .expect("encode query");
+    socket.send_to(&bytes, address).expect("send query");
+    let mut buffer = [0_u8; 4096];
+    let (length, _) = common::udp_recv_from(&socket, &mut buffer).expect("recv response");
+    Message::decode(&buffer[..length], &DecodeLimits::default()).expect("decode response")
+}
+
+#[test]
+fn secondary_signs_nsec3_after_axfr() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let key_dir = directory.path().join("keys");
+    let ksk = PrivateKey::generate(Algorithm::ED25519).expect("ksk");
+    let zsk = PrivateKey::generate(Algorithm::ED25519).expect("zsk");
+    let ksk_paths =
+        write_key_pair(&key_dir, &name(ORIGIN), &ksk, 257, &NoopAudit).expect("write ksk");
+    let zsk_paths =
+        write_key_pair(&key_dir, &name(ORIGIN), &zsk, 256, &NoopAudit).expect("write zsk");
+
+    let primary_addr = common::reserved_tcp_addr();
+    let (primary_zone, primary_cfg) =
+        primary_config(zone_config(1, "192.0.2.10"), Vec::new(), primary_addr);
+    let mut primary = Server::start(&primary_cfg).expect("start primary");
+
+    let secondary_zone = common::TempZone::empty("secondary-nsec3");
+    let mut secondary_cfg = secondary_config(
+        primary_addr,
+        Some(secondary_zone.path().to_path_buf()),
+        "c2VjcmV0",
+        300,
+        1,
+        true,
+    );
+    secondary_cfg.dnssec.insert(
+        ORIGIN.to_owned(),
+        DnssecZoneConfig {
+            keys: vec![
+                DnssecKeyConfig {
+                    role: Some(DnssecKeyRole::Ksk),
+                    path: ksk_paths.private,
+                    algorithm: None,
+                    flags: None,
+                },
+                DnssecKeyConfig {
+                    role: Some(DnssecKeyRole::Zsk),
+                    path: zsk_paths.private,
+                    algorithm: None,
+                    flags: None,
+                },
+            ],
+            validity_days: Some(30),
+            inception_skew: Some(300),
+            denial: Some(DnssecDenial::Nsec3),
+            nsec3_salt: Some("aabbcc".to_owned()),
+            nsec3_iterations: Some(0),
+            nsec3_opt_out: Some(false),
+            rotation: None,
+        },
+    );
+    let mut secondary = Server::start(&secondary_cfg).expect("start secondary");
+    assert!(
+        wait_for_serial(&secondary, 1, Duration::from_secs(5)),
+        "secondary did not transfer serial 1"
+    );
+
+    let response = dns_query_do(&secondary, "missing.example.com.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::NXDOMAIN);
+    assert!(
+        response
+            .authority()
+            .iter()
+            .any(|record| record.rr_type() == Rtype::NSEC3),
+        "NXDOMAIN must carry NSEC3 proof: {:?}",
+        response.authority()
+    );
+    assert!(
+        response
+            .authority()
+            .iter()
+            .any(|record| record.rr_type() == Rtype::RRSIG),
+        "NXDOMAIN must carry RRSIG: {:?}",
+        response.authority()
+    );
+
+    secondary.shutdown().expect("shutdown secondary");
+    primary.shutdown().expect("shutdown primary");
+    drop(primary_zone);
+    drop(secondary_zone);
 }

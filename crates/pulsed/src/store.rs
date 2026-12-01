@@ -448,6 +448,19 @@ impl SharedZoneAdmin {
             )));
         }
         let rrsets = rrsets_from_snapshot(snapshot)?;
+        let configured = self.dnssec.is_configured(origin);
+        let (rrsets, denial) = if configured {
+            let signed = self
+                .dnssec
+                .sign(origin, &rrsets, dnssec::now_unix())
+                .map_err(|error| {
+                    SecondaryError::Store(format!("cannot sign secondary zone {origin}: {error}"))
+                })?;
+            let denial = denial_from_kind(signed.denial);
+            (signed.rrsets, denial)
+        } else {
+            (rrsets, Denial::Nsec)
+        };
         let default_ttl = existing
             .as_ref()
             .and_then(|entry| Ttl::new(entry.default_ttl).ok())
@@ -457,11 +470,16 @@ impl SharedZoneAdmin {
             origin,
             ZoneKind::Secondary,
             default_ttl,
-            Denial::Nsec,
+            denial,
             &rrsets,
             &[],
         )
         .map_err(SecondaryError::Store)?;
+        if configured
+            && let Some(entry) = store.zone_entry(origin).map_err(SecondaryError::Store)?
+        {
+            self.dnssec.set_denial_index(origin, entry.version, &rrsets);
+        }
         self.after_commit(origin, previous);
         Ok(())
     }
@@ -1082,10 +1100,18 @@ fn server_state(entry: &ZoneEntry, expired: &HashSet<Name>) -> ServerZoneState {
 pub(crate) fn sign_configured_zones(
     store: &ZoneStore,
     dnssec: &DnssecSigners,
+    allow_missing: &HashSet<Name>,
 ) -> Result<usize, String> {
     let mut signed_count = 0_usize;
     for origin in dnssec.origins() {
         let Some(entry) = store.zone_entry(origin)? else {
+            if allow_missing.contains(origin) {
+                logging::info(
+                    "dnssec",
+                    &format!("zone {origin} is not loaded yet; signing after the first transfer"),
+                );
+                continue;
+            }
             return Err(format!(
                 "DNSSEC is configured for zone {origin}, but the zone is not loaded"
             ));
