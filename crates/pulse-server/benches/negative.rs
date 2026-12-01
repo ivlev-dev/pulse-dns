@@ -324,7 +324,7 @@ fn measure(engine: &QueryEngine, request: &Message, iterations: usize) -> Stats 
     for _ in 0..(iterations / 10).max(1) {
         black_box(
             engine
-                .respond_into(request, Transport::Udp, &mut out, &mut scratch)
+                .respond_into(request, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("warmup response"),
         );
     }
@@ -334,7 +334,7 @@ fn measure(engine: &QueryEngine, request: &Message, iterations: usize) -> Stats 
         let begin = Instant::now();
         black_box(
             engine
-                .respond_into(request, Transport::Udp, &mut out, &mut scratch)
+                .respond_into(request, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("response"),
         );
         samples.push(u64::try_from(begin.elapsed().as_nanos()).unwrap_or(u64::MAX));

@@ -241,12 +241,12 @@ fn ref_fast_path_is_allocation_free() {
             .expect("encoded query");
         let parsed = MessageRef::decode_simple_edns(&bytes).expect("simple query");
 
-        let warm = engine.respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch);
+        let warm = engine.respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch);
         assert!(warm.is_some(), "{label}: hot path must answer");
 
         let allocations = measure(|| {
             let len = engine
-                .respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+                .respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("hot path response");
             assert!(len <= 512, "{label}: UDP response exceeds 512 bytes");
         });
@@ -263,13 +263,13 @@ fn ref_fast_path_is_allocation_free() {
     let parsed = MessageRef::decode_simple_edns(&bytes).expect("simple query");
     let yx = yxdomain_engine();
     assert!(
-        yx.respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+        yx.respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
             .is_some(),
         "dname-yxdomain: hot path must answer"
     );
     let allocations = measure(|| {
         let len = yx
-            .respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+            .respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
             .expect("hot path response");
         assert!(len <= 512, "dname-yxdomain: UDP response exceeds 512");
     });
@@ -317,11 +317,12 @@ fn ref_fast_path_is_allocation_free() {
                 .encode(&EncodeOptions::compressed())
                 .expect("encoded query");
             let parsed = MessageRef::decode_simple_edns(&bytes).expect("simple query");
-            let warm = signed.respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch);
+            let warm =
+                signed.respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch);
             assert!(warm.is_some(), "{kind}-{label}: hot path must answer");
             let allocations = measure(|| {
                 let len = signed
-                    .respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+                    .respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
                     .expect("hot path response");
                 assert!(len <= 1232, "{kind}-{label}: response too large");
             });

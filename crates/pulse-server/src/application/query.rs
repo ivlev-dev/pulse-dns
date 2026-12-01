@@ -1,6 +1,7 @@
 //! Движок авторитетных запросов: разбор вопроса, композиция ответа, EDNS, усечение.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use pulse_dns::{
@@ -262,8 +263,13 @@ impl QueryEngine {
     /// Обрабатывает запрос и всегда возвращает ответ (при внутренней ошибке —
     /// `SERVFAIL`).
     #[must_use]
-    pub fn respond(&self, request: &Message, transport: Transport) -> Message {
-        if let Ok(response) = self.try_respond(request, transport) {
+    pub fn respond(
+        &self,
+        request: &Message,
+        transport: Transport,
+        source: Option<IpAddr>,
+    ) -> Message {
+        if let Ok(response) = self.try_respond(request, transport, source) {
             response
         } else {
             self.stats.record_servfail();
@@ -281,6 +287,7 @@ impl QueryEngine {
         &self,
         request: &Message,
         transport: Transport,
+        source: Option<IpAddr>,
     ) -> Result<Message, QueryError> {
         self.stats.record_query();
 
@@ -315,6 +322,12 @@ impl QueryEngine {
             self.stats.record_refused();
             return Ok(Self::error_response(request, Rcode::REFUSED));
         };
+        if let Some(source) = source
+            && !zone.allows_query(source)
+        {
+            self.stats.record_refused();
+            return Ok(Self::error_response(request, Rcode::REFUSED));
+        }
         if zone.state() == ZoneState::Expired {
             self.stats.record_servfail();
             return Ok(Self::error_response(request, Rcode::SERVFAIL));
@@ -384,10 +397,11 @@ impl QueryEngine {
         &self,
         request: &Message,
         transport: Transport,
+        source: Option<IpAddr>,
         out: &mut [u8],
         scratch: &mut Scratch,
     ) -> Result<usize, QueryError> {
-        if let Ok(response) = self.try_respond_into(request, transport, out, scratch) {
+        if let Ok(response) = self.try_respond_into(request, transport, source, out, scratch) {
             return Ok(response.len);
         }
         self.stats.record_servfail();
@@ -423,6 +437,7 @@ impl QueryEngine {
         &self,
         request: &MessageRef<'_>,
         transport: Transport,
+        source: Option<IpAddr>,
         out: &mut [u8],
         scratch: &mut Scratch,
     ) -> Option<usize> {
@@ -439,17 +454,34 @@ impl QueryEngine {
             return None;
         }
         let zone = self.find_zone_wire(qname.as_wire())?;
+        let response_edns = request_edns.map(|edns| {
+            Edns::new(negotiated_payload_size(edns.udp_payload_size()))
+                .with_version(0)
+                .with_dnssec_ok(edns.dnssec_ok())
+        });
+        if let Some(source) = source
+            && !zone.allows_query(source)
+        {
+            self.stats.record_query();
+            self.stats.record_refused();
+            let response = Self::encode_fast_error(
+                request,
+                qname,
+                qtype,
+                transport,
+                out,
+                scratch,
+                response_edns.as_ref(),
+                Rcode::REFUSED,
+            )?;
+            return Some(response.len);
+        }
         if zone.state() != ZoneState::Serving || zone.class() != Rclass::IN {
             return None;
         }
         if !qname.is_subdomain_of_name(zone.origin()) {
             return None;
         }
-        let response_edns = request_edns.map(|edns| {
-            Edns::new(negotiated_payload_size(edns.udp_payload_size()))
-                .with_version(0)
-                .with_dnssec_ok(edns.dnssec_ok())
-        });
         let cache = self.cache.as_ref().filter(|cache| cache.enabled());
         let cache_key = cache.and_then(|_| Self::cache_key(request, zone, transport));
         if let (Some(cache), Some(key)) = (cache, cache_key.as_ref())
@@ -818,10 +850,12 @@ impl QueryEngine {
         })
     }
 
-    /// Кодирует ошибочный ответ (`SERVFAIL`) в том же виде, что и полный путь.
+    /// Кодирует ошибочный ответ (`SERVFAIL`/`REFUSED`) в том же виде, что и
+    /// полный путь.
     ///
-    /// Используется для цикла `CNAME`/`DNAME`: ответ не содержит answer, но
-    /// содержит вопрос и эхо `OPT`, поэтому байты совпадают с `error_into`.
+    /// Используется для цикла `CNAME`/`DNAME` и отказа ACL: ответ не содержит
+    /// answer, но содержит вопрос и эхо `OPT`, поэтому байты совпадают с
+    /// `error_into`.
     #[allow(clippy::too_many_arguments)]
     fn encode_fast_error(
         request: &MessageRef<'_>,
@@ -892,6 +926,7 @@ impl QueryEngine {
         &self,
         request: &Message,
         transport: Transport,
+        source: Option<IpAddr>,
         out: &mut [u8],
         scratch: &mut Scratch,
     ) -> Result<EncodedResponse, QueryError> {
@@ -928,6 +963,12 @@ impl QueryEngine {
             self.stats.record_refused();
             return Self::error_into(request, Rcode::REFUSED, out, &mut scratch.encode);
         };
+        if let Some(source) = source
+            && !zone.allows_query(source)
+        {
+            self.stats.record_refused();
+            return Self::error_into(request, Rcode::REFUSED, out, &mut scratch.encode);
+        }
         if zone.state() == ZoneState::Expired {
             self.stats.record_servfail();
             return Self::error_into(request, Rcode::SERVFAIL, out, &mut scratch.encode);

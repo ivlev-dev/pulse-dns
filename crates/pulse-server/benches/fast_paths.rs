@@ -218,16 +218,16 @@ fn engine_run(
     let mut timings = Vec::with_capacity(samples);
     for _ in 0..warm {
         let _ = if fast {
-            engine.respond_ref_into(&parsed, transport, &mut out, &mut scratch)
+            engine.respond_ref_into(&parsed, transport, None, &mut out, &mut scratch)
         } else {
             engine
-                .respond_into(request, transport, &mut out, &mut scratch)
+                .respond_into(request, transport, None, &mut out, &mut scratch)
                 .ok()
         };
     }
     if fast
         && engine
-            .respond_ref_into(&parsed, transport, &mut out, &mut scratch)
+            .respond_ref_into(&parsed, transport, None, &mut out, &mut scratch)
             .is_none()
     {
         return (f64::NAN, f64::NAN, f64::NAN);
@@ -236,11 +236,17 @@ fn engine_run(
         let start = Instant::now();
         for _ in 0..batch {
             if fast {
-                black_box(engine.respond_ref_into(&parsed, transport, &mut out, &mut scratch));
+                black_box(engine.respond_ref_into(
+                    &parsed,
+                    transport,
+                    None,
+                    &mut out,
+                    &mut scratch,
+                ));
             } else {
                 black_box(
                     engine
-                        .respond_into(request, transport, &mut out, &mut scratch)
+                        .respond_into(request, transport, None, &mut out, &mut scratch)
                         .ok(),
                 );
             }
@@ -255,11 +261,11 @@ fn engine_run(
     COUNTING.store(true, Ordering::Relaxed);
     for _ in 0..samples * batch {
         if fast {
-            black_box(engine.respond_ref_into(&parsed, transport, &mut out, &mut scratch));
+            black_box(engine.respond_ref_into(&parsed, transport, None, &mut out, &mut scratch));
         } else {
             black_box(
                 engine
-                    .respond_into(request, transport, &mut out, &mut scratch)
+                    .respond_into(request, transport, None, &mut out, &mut scratch)
                     .ok(),
             );
         }

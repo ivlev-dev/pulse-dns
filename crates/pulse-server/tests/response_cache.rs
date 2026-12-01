@@ -44,7 +44,7 @@ fn respond(engine: &QueryEngine, wire: &[u8], transport: Transport) -> Option<Ve
     let parsed = MessageRef::decode_simple_edns(wire)?;
     let mut out = vec![0_u8; 65_535];
     let mut scratch = Scratch::new();
-    let len = engine.respond_ref_into(&parsed, transport, &mut out, &mut scratch)?;
+    let len = engine.respond_ref_into(&parsed, transport, None, &mut out, &mut scratch)?;
     out.truncate(len);
     Some(out)
 }

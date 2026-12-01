@@ -17,7 +17,11 @@ use pulse_api::{
     TransferResult, WriteOutcome, ZoneAdmin, ZoneAllow, ZoneFileMetrics, ZoneKind, ZoneMetaInput,
     ZonePage, ZoneSettings, ZoneSettingsPatch, ZoneSettingsView, next_serial,
 };
-use pulse_dns::{Name, Rclass, Rdata, Rrset, Rtype, Serial, Ttl, UpdateError, UpdateRequest};
+use pulse_dns::{
+    DecodeLimits, EncodeOptions, Message, MessageRef, Name, NameRef, Rclass, Rcode, Rdata, Rrset,
+    Rtype, Serial, Ttl, UpdateError, UpdateRequest,
+};
+use pulse_resolver::{Resolver, ResolverConfig, UpstreamConfig};
 use pulse_server::dnssec_incremental::{SignNode, UpdateChanges, ZoneEdit};
 use pulse_server::update::{UpdateOutcome, UpdateTarget};
 use pulse_server::{
@@ -55,6 +59,15 @@ pub(crate) struct UpdateZoneState {
     pub serving: bool,
 }
 
+/// Дополнительные настройки зоны, не входящие в каталог v2.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ZoneExtra {
+    /// ACL клиентов, которым разрешены запросы к зоне (CIDR).
+    pub allow_query: Vec<String>,
+    /// Upstream-адреса forward-зоны.
+    pub forward_upstreams: Vec<String>,
+}
+
 /// Общий администратор: zonefile, DNS-движок, transfer и secondary.
 pub(crate) struct SharedZoneAdmin {
     store: Option<Arc<ZoneStore>>,
@@ -62,6 +75,10 @@ pub(crate) struct SharedZoneAdmin {
     views: RwLock<HashMap<Name, Arc<FileZoneView>>>,
     /// Версия головы, из которой построена view (для poll роли `dns`).
     view_versions: RwLock<HashMap<Name, u64>>,
+    /// Дополнительные настройки зон (ACL запросов и forward upstreams).
+    zone_extra: RwLock<HashMap<Name, ZoneExtra>>,
+    /// Готовые forward-резолверы для forward-зон.
+    forwarders: RwLock<HashMap<Name, Arc<Resolver>>>,
     engine: RwLock<Arc<QueryEngine>>,
     query_stats: Arc<QueryStats>,
     /// Кеш готовых ответов, общий для всех поколений движка.
@@ -130,14 +147,33 @@ impl SharedZoneAdmin {
         let expired = secondary.expired_origins();
         let mut views = HashMap::with_capacity(zones.len());
         let mut versions = HashMap::with_capacity(zones.len());
+        let mut zone_extra = HashMap::with_capacity(zones.len());
+        let mut forwarders = HashMap::new();
         for entry in &zones {
             let Some(store) = &store else {
                 continue;
             };
-            let view = FileZoneView::new(Arc::clone(store), entry, server_state(entry, &expired))
+            let extra = ZoneExtra {
+                allow_query: entry.allow_query.clone(),
+                forward_upstreams: entry.forward_upstreams.clone(),
+            };
+            if kind_from_flags(entry.flags) != ZoneKind::Forward {
+                let view = FileZoneView::new(
+                    Arc::clone(store),
+                    entry,
+                    server_state(entry, &expired),
+                    &extra.allow_query,
+                )
                 .map_err(StoreError)?;
-            views.insert(entry.origin.clone(), Arc::new(view));
+                views.insert(entry.origin.clone(), Arc::new(view));
+            }
             versions.insert(entry.origin.clone(), entry.version);
+            if kind_from_flags(entry.flags) == ZoneKind::Forward
+                && let Some(resolver) = build_forwarder(&extra.forward_upstreams)
+            {
+                forwarders.insert(entry.origin.clone(), resolver);
+            }
+            zone_extra.insert(entry.origin.clone(), extra);
         }
         let engine = build_engine(&views, &query_stats, &response_cache);
         let update = crate::update::UpdateService::new(config, Arc::clone(&tsig_keys))
@@ -146,6 +182,8 @@ impl SharedZoneAdmin {
             store,
             views: RwLock::new(views),
             view_versions: RwLock::new(versions),
+            zone_extra: RwLock::new(zone_extra),
+            forwarders: RwLock::new(forwarders),
             engine: RwLock::new(engine),
             query_stats,
             response_cache,
@@ -173,6 +211,114 @@ impl SharedZoneAdmin {
 
     pub(crate) fn update_metrics(&self) -> Arc<crate::update::UpdateMetrics> {
         self.update.metrics()
+    }
+
+    fn extra(&self, origin: &Name) -> ZoneExtra {
+        self.zone_extra
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(origin)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn set_extra(&self, origin: &Name, extra: &ZoneExtra) -> Result<(), AdminError> {
+        if let Some(store) = &self.store
+            && store
+                .zone_entry(origin)
+                .map_err(AdminError::Storage)?
+                .is_some()
+        {
+            store
+                .update_zone_extra(
+                    origin,
+                    extra.allow_query.clone(),
+                    extra.forward_upstreams.clone(),
+                )
+                .map_err(AdminError::Storage)?;
+        }
+        self.zone_extra
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(origin.clone(), extra.clone());
+        self.rebuild_forwarder(origin, &extra.forward_upstreams);
+        Ok(())
+    }
+
+    fn rebuild_forwarder(&self, origin: &Name, upstreams: &[String]) {
+        let resolver = build_forwarder(upstreams);
+        let mut forwarders = self
+            .forwarders
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(resolver) = resolver {
+            forwarders.insert(origin.clone(), resolver);
+        } else {
+            forwarders.remove(origin);
+        }
+    }
+
+    pub(crate) fn has_forward_zones(&self) -> bool {
+        !self
+            .forwarders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn forward_origin(&self, qname: NameRef<'_>) -> Option<Name> {
+        let forwarders = self
+            .forwarders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        forwarders
+            .keys()
+            .filter(|origin| qname.is_subdomain_of_name(origin))
+            .max_by_key(|origin| origin.labels().count())
+            .cloned()
+    }
+
+    /// Пересылает запрос в upstream forward-зоны, если `qname` попадает под неё.
+    ///
+    /// `None` — это не forward-зона; иначе готовый wire-ответ.
+    pub(crate) fn handle_forward(
+        &self,
+        request: &[u8],
+        _transport: pulse_server::Transport,
+        source: Option<std::net::IpAddr>,
+    ) -> Option<Vec<u8>> {
+        if self
+            .forwarders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            return None;
+        }
+        let origin = if let Some(parsed) = MessageRef::decode_simple_edns(request) {
+            let qname = parsed.qname()?;
+            self.forward_origin(qname)?
+        } else {
+            let message = Message::decode(request, &DecodeLimits::default()).ok()?;
+            let qname = message.questions().first()?.qname();
+            self.forward_origin(NameRef::from_name(qname))?
+        };
+        let message = Message::decode(request, &DecodeLimits::default()).ok()?;
+        if let Some(source) = source
+            && !allow_query_allows(&self.extra(&origin).allow_query, source)
+        {
+            let mut response = Message::response(&message);
+            response.set_rcode(Rcode::REFUSED);
+            return response.encode(&EncodeOptions::compressed()).ok();
+        }
+        let resolver = self
+            .forwarders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&origin)
+            .cloned()?;
+        let response = resolver.resolve(&message);
+        response.encode(&EncodeOptions::compressed()).ok()
     }
 
     /// Перечитывает state-файл управляемых ключей.
@@ -516,6 +662,9 @@ impl SharedZoneAdmin {
         };
         let entry = store.zone_entry(origin).map_err(AdminError::Storage)?;
         let expired = self.secondary.expired_origins();
+        let extra = entry
+            .as_ref()
+            .map_or_else(ZoneExtra::default, extra_from_entry);
         let mut views = self.views.write().unwrap_or_else(PoisonError::into_inner);
         let mut versions = self
             .view_versions
@@ -526,17 +675,31 @@ impl SharedZoneAdmin {
             |entry| Some(u64::from(entry.zone_seq)),
         );
         if let Some(entry) = entry {
-            let view = FileZoneView::new(Arc::clone(store), &entry, server_state(&entry, &expired))
+            if kind_from_flags(entry.flags) == ZoneKind::Forward {
+                views.remove(origin);
+            } else {
+                let view = FileZoneView::new(
+                    Arc::clone(store),
+                    &entry,
+                    server_state(&entry, &expired),
+                    &extra.allow_query,
+                )
                 .map_err(|error| {
                     logging::error("zone_store", &error);
                     AdminError::Internal
                 })?;
-            views.insert(origin.clone(), Arc::new(view));
+                views.insert(origin.clone(), Arc::new(view));
+            }
             versions.insert(origin.clone(), entry.version);
         } else {
             views.remove(origin);
             versions.remove(origin);
         }
+        self.zone_extra
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(origin.clone(), extra.clone());
+        self.rebuild_forwarder(origin, &extra.forward_upstreams);
         let engine = build_engine(&views, &self.query_stats, &self.response_cache);
         *self.engine.write().unwrap_or_else(PoisonError::into_inner) = engine;
         if let Some(seq) = invalidated {
@@ -580,10 +743,19 @@ impl SharedZoneAdmin {
                 if same {
                     continue;
                 }
-                let view =
-                    FileZoneView::new(Arc::clone(store), entry, server_state(entry, &expired))
-                        .map_err(|error| format!("zone {}: {error}", entry.origin))?;
-                views.insert(entry.origin.clone(), Arc::new(view));
+                let extra = extra_from_entry(entry);
+                if kind_from_flags(entry.flags) == ZoneKind::Forward {
+                    views.remove(&entry.origin);
+                } else {
+                    let view = FileZoneView::new(
+                        Arc::clone(store),
+                        entry,
+                        server_state(entry, &expired),
+                        &extra.allow_query,
+                    )
+                    .map_err(|error| format!("zone {}: {error}", entry.origin))?;
+                    views.insert(entry.origin.clone(), Arc::new(view));
+                }
                 versions.insert(entry.origin.clone(), entry.version);
                 invalidated.push(u64::from(entry.zone_seq));
                 changed = changed.saturating_add(1);
@@ -624,15 +796,39 @@ impl SharedZoneAdmin {
         let expired = self.secondary.expired_origins();
         let mut views = HashMap::with_capacity(zones.len());
         let mut versions = HashMap::with_capacity(zones.len());
+        let mut extras = HashMap::with_capacity(zones.len());
+        let mut forwarders = HashMap::new();
         for entry in &zones {
-            let view = FileZoneView::new(Arc::clone(store), entry, server_state(entry, &expired))
+            let extra = extra_from_entry(entry);
+            if kind_from_flags(entry.flags) == ZoneKind::Forward
+                && let Some(resolver) = build_forwarder(&extra.forward_upstreams)
+            {
+                forwarders.insert(entry.origin.clone(), resolver);
+            }
+            if kind_from_flags(entry.flags) != ZoneKind::Forward {
+                let view = FileZoneView::new(
+                    Arc::clone(store),
+                    entry,
+                    server_state(entry, &expired),
+                    &extra.allow_query,
+                )
                 .map_err(|error| {
-                logging::error("zone_store", &error);
-                AdminError::Internal
-            })?;
-            views.insert(entry.origin.clone(), Arc::new(view));
+                    logging::error("zone_store", &error);
+                    AdminError::Internal
+                })?;
+                views.insert(entry.origin.clone(), Arc::new(view));
+            }
             versions.insert(entry.origin.clone(), entry.version);
+            extras.insert(entry.origin.clone(), extra);
         }
+        *self
+            .zone_extra
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = extras;
+        *self
+            .forwarders
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = forwarders;
         let engine = build_engine(&views, &self.query_stats, &self.response_cache);
         *self.views.write().unwrap_or_else(PoisonError::into_inner) = views;
         *self
@@ -1055,6 +1251,36 @@ impl ZoneEdit for WriterEdit<'_, '_> {
         next.map(|name| name_from_rle(&name).map_err(|error| self.error(error)))
             .transpose()
     }
+}
+
+fn allow_query_allows(allow_query: &[String], source: std::net::IpAddr) -> bool {
+    if allow_query.is_empty() {
+        return true;
+    }
+    pulse_tls::Acl::from_cidrs(allow_query).is_ok_and(|acl| acl.allows(source))
+}
+
+fn extra_from_entry(entry: &ZoneEntry) -> ZoneExtra {
+    ZoneExtra {
+        allow_query: entry.allow_query.clone(),
+        forward_upstreams: entry.forward_upstreams.clone(),
+    }
+}
+
+fn build_forwarder(upstreams: &[String]) -> Option<Arc<Resolver>> {
+    if upstreams.is_empty() {
+        return None;
+    }
+    let parsed = upstreams
+        .iter()
+        .filter_map(|upstream| UpstreamConfig::parse(upstream).ok())
+        .collect::<Vec<_>>();
+    if parsed.is_empty() {
+        return None;
+    }
+    Resolver::new(ResolverConfig::forward_upstreams(parsed))
+        .ok()
+        .map(Arc::new)
 }
 
 fn build_engine(
@@ -1588,6 +1814,7 @@ impl ZoneAdmin for SharedZoneAdmin {
         store
             .create_zone(origin, meta.kind, meta.default_ttl, meta.denial)
             .map_err(AdminError::Storage)?;
+        self.set_extra(origin, &ZoneExtra::default())?;
         self.after_commit(origin, None);
         zone_view(store, origin)
     }
@@ -1856,12 +2083,18 @@ impl ZoneAdmin for SharedZoneAdmin {
             store
                 .update_zone_meta(origin, meta.kind, meta.default_ttl, meta.denial)
                 .map_err(AdminError::Storage)?;
+            let mut extra = self.extra(origin);
+            if meta.kind != ZoneKind::Forward {
+                extra.forward_upstreams.clear();
+            }
+            self.set_extra(origin, &extra)?;
             false
         } else {
             check_create(preconditions)?;
             store
                 .create_zone(origin, meta.kind, meta.default_ttl, meta.denial)
                 .map_err(AdminError::Storage)?;
+            self.set_extra(origin, &ZoneExtra::default())?;
             true
         };
         self.after_commit(origin, None);
@@ -1880,6 +2113,14 @@ impl ZoneAdmin for SharedZoneAdmin {
         check_existing(preconditions, &view.etag, view.version)?;
         let previous = self.previous_snapshot(origin, store);
         store.delete_zone(origin).map_err(AdminError::Storage)?;
+        self.zone_extra
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
+        self.forwarders
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
         self.after_commit(origin, previous.as_ref());
         Ok(())
     }
@@ -2229,11 +2470,14 @@ impl ZoneAdmin for SharedZoneAdmin {
             return Err(AdminError::zone_not_found());
         };
         let version = entry.version.max(1);
+        let extra = self.extra(origin);
         Ok(ZoneSettingsView {
             zone: origin.clone(),
             settings: ZoneSettings {
                 default_ttl: Ttl::new(entry.default_ttl).unwrap_or(Ttl::from_wire(3600)),
                 denial: denial_from_u8(entry.denial).unwrap_or(Denial::Nsec),
+                allow_query: extra.allow_query,
+                forward_upstreams: extra.forward_upstreams,
             },
             version,
             etag: zone_etag(entry.zone_seq, version, entry.version),
@@ -2272,9 +2516,17 @@ impl ZoneAdmin for SharedZoneAdmin {
         let denial = patch
             .denial
             .unwrap_or_else(|| denial_from_u8(entry.denial).unwrap_or(Denial::Nsec));
+        let mut extra = self.extra(origin);
+        if let Some(allow_query) = &patch.allow_query {
+            extra.allow_query.clone_from(allow_query);
+        }
+        if let Some(forward_upstreams) = &patch.forward_upstreams {
+            extra.forward_upstreams.clone_from(forward_upstreams);
+        }
         store
             .update_zone_meta(origin, kind, default_ttl, denial)
             .map_err(AdminError::Storage)?;
+        self.set_extra(origin, &extra)?;
         self.after_commit(origin, None);
         self.get_settings(origin)
     }

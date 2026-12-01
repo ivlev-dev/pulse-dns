@@ -40,7 +40,7 @@ proptest! {
         } else {
             edns_query(&qname, qtype, 1232, false)
         };
-        let response = example_engine().respond(&request, transport);
+        let response = example_engine().respond(&request, transport, None);
 
         prop_assert_eq!(response.id(), request.id());
         prop_assert!(response.flags().qr());
@@ -79,7 +79,7 @@ proptest! {
             return Ok(());
         }
         let request = query(&qname, QTYPE_MATRIX[type_index]);
-        let response = example_engine().respond(&request, Transport::Udp);
+        let response = example_engine().respond(&request, Transport::Udp, None);
         let bytes = response
             .encode(&EncodeOptions::compressed())
             .expect("response encodes");

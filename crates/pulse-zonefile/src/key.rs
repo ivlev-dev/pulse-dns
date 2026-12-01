@@ -25,6 +25,8 @@ use crate::wire;
 
 /// Тип ключа каталога зон (`T_ZONE_ENTRY`).
 pub const T_ZONE_ENTRY: u16 = 0xFFFE;
+/// Ключ дополнительных настроек зоны в каталоге (ACL, forward upstreams).
+pub const T_ZONE_EXTRA: u16 = 0xFFFD;
 /// Тип ключа-маркера имени (`T_NODE`). Всегда первый ключ имени.
 pub const T_NODE: u16 = 0x0000;
 /// Тип записи `RRSIG`; различается по `subtype` (covered type).

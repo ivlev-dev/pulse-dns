@@ -7,6 +7,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -84,6 +85,8 @@ pub struct InMemoryZone {
     cache_seq: u64,
     /// Версия данных зоны (растёт на каждой вставке/изменении).
     cache_version: Arc<AtomicU64>,
+    /// Разрешённые источники запросов; `None` — без ограничений.
+    allowed_sources: Option<HashSet<IpAddr>>,
 }
 
 impl InMemoryZone {
@@ -106,6 +109,7 @@ impl InMemoryZone {
             nsec3: Vec::new(),
             cache_seq: NEXT_ZONE_SEQ.fetch_add(1, AtomicOrdering::Relaxed),
             cache_version: Arc::new(AtomicU64::new(1)),
+            allowed_sources: None,
         }
     }
 
@@ -124,6 +128,16 @@ impl InMemoryZone {
     #[must_use]
     pub fn with_state(mut self, state: ZoneState) -> Self {
         self.state = state;
+        self
+    }
+
+    /// Ограничивает источники запросов перечисленными адресами.
+    ///
+    /// Пустой набор запрещает все запросы с известным источником. `None`
+    /// (по умолчанию) не ограничивает источники.
+    #[must_use]
+    pub fn with_allowed_sources(mut self, sources: impl IntoIterator<Item = IpAddr>) -> Self {
+        self.allowed_sources = Some(sources.into_iter().collect());
         self
     }
 
@@ -296,6 +310,12 @@ impl ZoneView for InMemoryZone {
 
     fn state(&self) -> ZoneState {
         self.state
+    }
+
+    fn allows_query(&self, source: IpAddr) -> bool {
+        self.allowed_sources
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&source))
     }
 
     fn cache_identity(&self) -> Option<ZoneIdentity> {

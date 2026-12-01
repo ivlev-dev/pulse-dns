@@ -125,11 +125,11 @@ pub use journal::{
 pub use memory::{InMemoryZoneAdmin, StoreSnapshot, ZoneSnapshot};
 pub use port::{
     Denial, ImportMode, ImportReport, KeyRotationKeyView, KeyRotationView, ListRrsets, ListZones,
-    Precondition, Preconditions, RolloverRequest, RrsetInput, RrsetPage, RrsetPatch,
-    RrsetPatchOutcome, RrsetView, SerialState, SerialUpdate, SerialUpdateResult, TransferKind,
-    TransferRequest, TransferResult, TsigKeyInput, TsigKeyView, WriteOutcome, ZoneAdmin, ZoneAllow,
-    ZoneFileMetrics, ZoneId, ZoneKind, ZoneMetaInput, ZonePage, ZoneSettings, ZoneSettingsPatch,
-    ZoneSettingsView, ZoneView, next_serial,
+    MAX_FORWARD_UPSTREAMS, Precondition, Preconditions, RolloverRequest, RrsetInput, RrsetPage,
+    RrsetPatch, RrsetPatchOutcome, RrsetView, SerialState, SerialUpdate, SerialUpdateResult,
+    TransferKind, TransferRequest, TransferResult, TsigKeyInput, TsigKeyView, WriteOutcome,
+    ZoneAdmin, ZoneAllow, ZoneFileMetrics, ZoneId, ZoneKind, ZoneMetaInput, ZonePage, ZoneSettings,
+    ZoneSettingsPatch, ZoneSettingsView, ZoneView, is_cidr, is_forward_upstream, next_serial,
 };
 pub use server::{
     ApiServerError, MetricsProvider, RunningServer, serve, serve_with_journal, serve_with_metrics,

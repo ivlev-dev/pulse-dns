@@ -408,8 +408,8 @@ fn nsec_negative_and_wildcard_match_linear_path() {
     ] {
         let request = query(qname, qtype);
         assert_eq!(
-            engine.respond(&request, Transport::Udp),
-            linear.respond(&request, Transport::Udp),
+            engine.respond(&request, Transport::Udp, None),
+            linear.respond(&request, Transport::Udp, None),
             "{qname} {qtype}"
         );
     }
@@ -433,8 +433,8 @@ fn nsec3_negative_and_wildcard_match_linear_path() {
     ] {
         let request = query(qname, qtype);
         assert_eq!(
-            engine.respond(&request, Transport::Udp),
-            linear.respond(&request, Transport::Udp),
+            engine.respond(&request, Transport::Udp, None),
+            linear.respond(&request, Transport::Udp, None),
             "{qname} {qtype}"
         );
     }

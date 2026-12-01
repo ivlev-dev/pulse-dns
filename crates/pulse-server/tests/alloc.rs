@@ -51,7 +51,7 @@ fn measure(run: impl FnOnce()) -> usize {
 
 fn legacy(engine: &QueryEngine, request: &pulse_dns::Message, transport: Transport) -> usize {
     engine
-        .respond(request, transport)
+        .respond(request, transport, None)
         .encode(&EncodeOptions::compressed())
         .expect("legacy encode")
         .len()
@@ -65,7 +65,7 @@ fn streaming(
     scratch: &mut Scratch,
 ) -> usize {
     engine
-        .respond_into(request, transport, out, scratch)
+        .respond_into(request, transport, None, out, scratch)
         .expect("streaming response")
 }
 

@@ -1617,6 +1617,7 @@ dependencies = [
  "pulse-dnscrypt",
  "pulse-dnssec",
  "pulse-master",
+ "pulse-resolver",
  "pulse-runtime",
  "pulse-server",
  "pulse-tls",

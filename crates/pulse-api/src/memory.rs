@@ -19,11 +19,11 @@ use crate::error::{AdminError, Conflict, InvariantViolation};
 use crate::etag::{normalize_tag, rrset_etag, zone_etag};
 use crate::port::{
     Denial, ImportMode, ImportReport, KeyRotationKeyView, KeyRotationView, ListRrsets, ListZones,
-    Precondition, Preconditions, RolloverRequest, RrsetInput, RrsetPage, RrsetPatch,
-    RrsetPatchOutcome, RrsetView, SerialState, SerialUpdate, SerialUpdateResult, TransferRequest,
-    TransferResult, TsigKeyInput, TsigKeyView, WriteOutcome, ZoneAdmin, ZoneAllow, ZoneId,
-    ZoneKind, ZoneMetaInput, ZonePage, ZoneSettings, ZoneSettingsPatch, ZoneSettingsView, ZoneView,
-    next_serial,
+    MAX_FORWARD_UPSTREAMS, Precondition, Preconditions, RolloverRequest, RrsetInput, RrsetPage,
+    RrsetPatch, RrsetPatchOutcome, RrsetView, SerialState, SerialUpdate, SerialUpdateResult,
+    TransferRequest, TransferResult, TsigKeyInput, TsigKeyView, WriteOutcome, ZoneAdmin, ZoneAllow,
+    ZoneId, ZoneKind, ZoneMetaInput, ZonePage, ZoneSettings, ZoneSettingsPatch, ZoneSettingsView,
+    ZoneView, is_cidr, is_forward_upstream, next_serial,
 };
 use crate::rdata_text::is_managed_type;
 
@@ -45,6 +45,8 @@ struct ZoneData {
     txn: u64,
     default_ttl: Ttl,
     denial: Denial,
+    allow_query: Vec<String>,
+    forward_upstreams: Vec<String>,
     rrsets: BTreeMap<RrsetKey, RrsetRecord>,
     /// Существующие имена, включая узлы без RRset после удаления.
     nodes: HashSet<Name>,
@@ -80,6 +82,8 @@ impl ZoneData {
             settings: ZoneSettings {
                 default_ttl: self.default_ttl,
                 denial: self.denial,
+                allow_query: self.allow_query.clone(),
+                forward_upstreams: self.forward_upstreams.clone(),
             },
             version: self.version,
             etag: self.etag(),
@@ -255,6 +259,8 @@ impl InMemoryZoneAdmin {
             txn,
             default_ttl: meta.default_ttl,
             denial: meta.denial,
+            allow_query: Vec::new(),
+            forward_upstreams: Vec::new(),
             rrsets: records,
             nodes,
             created_at: now,
@@ -312,6 +318,8 @@ impl InMemoryZoneAdmin {
             txn,
             default_ttl: meta.default_ttl,
             denial: meta.denial,
+            allow_query: Vec::new(),
+            forward_upstreams: Vec::new(),
             rrsets: records,
             nodes,
             created_at: now,
@@ -483,6 +491,9 @@ impl InMemoryZoneAdmin {
         zone.kind = meta.kind;
         zone.default_ttl = meta.default_ttl;
         zone.denial = meta.denial;
+        if meta.kind != ZoneKind::Forward {
+            zone.forward_upstreams.clear();
+        }
         zone.version = zone.version.saturating_add(1);
         zone.txn = self.next_txn();
         zone.updated_at = std::time::SystemTime::now();
@@ -899,6 +910,8 @@ impl ZoneAdmin for InMemoryZoneAdmin {
             txn,
             default_ttl: meta.default_ttl,
             denial: meta.denial,
+            allow_query: Vec::new(),
+            forward_upstreams: Vec::new(),
             rrsets: BTreeMap::new(),
             nodes: HashSet::from([origin.clone()]),
             created_at: now,
@@ -1264,6 +1277,8 @@ impl ZoneAdmin for InMemoryZoneAdmin {
             txn,
             default_ttl: meta.default_ttl,
             denial: meta.denial,
+            allow_query: Vec::new(),
+            forward_upstreams: Vec::new(),
             rrsets: BTreeMap::new(),
             nodes: HashSet::from([origin.clone()]),
             created_at: now,
@@ -1563,6 +1578,43 @@ impl ZoneAdmin for InMemoryZoneAdmin {
         if let Some(denial) = patch.denial {
             data.denial = denial;
         }
+        if let Some(allow_query) = &patch.allow_query {
+            if let Some(value) = allow_query.iter().find(|value| !is_cidr(value)) {
+                return Err(AdminError::invariant(
+                    "/allow_query",
+                    "invalid-cidr",
+                    format!("invalid CIDR: {value}"),
+                ));
+            }
+            data.allow_query.clone_from(allow_query);
+        }
+        if let Some(forward_upstreams) = &patch.forward_upstreams {
+            if data.kind != ZoneKind::Forward {
+                return Err(AdminError::invariant(
+                    "/forward_upstreams",
+                    "forward-upstreams-not-allowed",
+                    "forward_upstreams is allowed only for forward zones",
+                ));
+            }
+            if forward_upstreams.is_empty() || forward_upstreams.len() > MAX_FORWARD_UPSTREAMS {
+                return Err(AdminError::invariant(
+                    "/forward_upstreams",
+                    "forward-upstreams-count",
+                    format!("forward_upstreams must contain 1..={MAX_FORWARD_UPSTREAMS} entries"),
+                ));
+            }
+            if let Some(value) = forward_upstreams
+                .iter()
+                .find(|value| !is_forward_upstream(value))
+            {
+                return Err(AdminError::invariant(
+                    "/forward_upstreams",
+                    "invalid-forward-upstream",
+                    format!("invalid forward upstream: {value}"),
+                ));
+            }
+            data.forward_upstreams.clone_from(forward_upstreams);
+        }
         data.version = data.version.saturating_add(1);
         data.txn = self.next_txn();
         data.updated_at = std::time::SystemTime::now();
@@ -1739,6 +1791,108 @@ mod tests {
             store.get_zone(&origin()),
             Err(AdminError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn settings_patch_updates_allow_query_and_rejects_invalid_cidr() {
+        let (store, etag) = store_with_zone();
+        let patched = store
+            .patch_settings(
+                &origin(),
+                &ZoneSettingsPatch {
+                    default_ttl: None,
+                    denial: None,
+                    allow_query: Some(vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()]),
+                    forward_upstreams: None,
+                },
+                &Preconditions::if_match(&etag),
+            )
+            .unwrap();
+        assert_eq!(
+            patched.settings.allow_query,
+            vec!["10.0.0.0/8".to_owned(), "2001:db8::/32".to_owned()]
+        );
+        assert_eq!(patched.settings.forward_upstreams, Vec::<String>::new());
+
+        let error = store
+            .patch_settings(
+                &origin(),
+                &ZoneSettingsPatch {
+                    default_ttl: None,
+                    denial: None,
+                    allow_query: Some(vec!["not-a-cidr".to_owned()]),
+                    forward_upstreams: None,
+                },
+                &Preconditions::if_match(&patched.etag),
+            )
+            .unwrap_err();
+        assert!(matches!(error, AdminError::InvariantViolation(_)));
+    }
+
+    #[test]
+    fn forward_upstreams_require_forward_zone_and_count_limit() {
+        let store = InMemoryZoneAdmin::new();
+        let created = store
+            .put_zone(&origin(), &meta(), &Preconditions::none())
+            .unwrap();
+        let error = store
+            .patch_settings(
+                &origin(),
+                &ZoneSettingsPatch {
+                    default_ttl: None,
+                    denial: None,
+                    allow_query: None,
+                    forward_upstreams: Some(vec!["192.0.2.53:53".to_owned()]),
+                },
+                &Preconditions::if_match(&created.value().etag),
+            )
+            .unwrap_err();
+        assert!(matches!(error, AdminError::InvariantViolation(_)));
+
+        let forward = ZoneMetaInput {
+            kind: ZoneKind::Forward,
+            default_ttl: Ttl::new(3600).unwrap(),
+            denial: Denial::Nsec,
+        };
+        let created = store
+            .put_zone(
+                &Name::parse("forward.example.").unwrap(),
+                &forward,
+                &Preconditions::none(),
+            )
+            .unwrap();
+        let etag = created.value().etag.clone();
+        let patched = store
+            .patch_settings(
+                &Name::parse("forward.example.").unwrap(),
+                &ZoneSettingsPatch {
+                    default_ttl: None,
+                    denial: None,
+                    allow_query: None,
+                    forward_upstreams: Some(vec!["192.0.2.53:53".to_owned()]),
+                },
+                &Preconditions::if_match(&etag),
+            )
+            .unwrap();
+        assert_eq!(
+            patched.settings.forward_upstreams,
+            vec!["192.0.2.53:53".to_owned()]
+        );
+
+        let too_many: Vec<String> = (0..17).map(|index| format!("192.0.2.{index}:53")).collect();
+        let error = store
+            .patch_settings(
+                &Name::parse("forward.example.").unwrap(),
+                &ZoneSettingsPatch {
+                    default_ttl: None,
+                    denial: None,
+                    allow_query: None,
+                    forward_upstreams: Some(too_many),
+                },
+                &Preconditions::if_match(&patched.etag),
+            )
+            .unwrap_err();
+        assert!(matches!(error, AdminError::InvariantViolation(_)));
     }
 
     #[test]

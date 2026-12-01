@@ -25,6 +25,7 @@ pulse-dns = { path = "../pulse-dns" }
 pulse-dnscrypt = { path = "../pulse-dnscrypt" }
 pulse-dnssec = { path = "../pulse-dnssec" }
 pulse-master = { path = "../pulse-master" }
+pulse-resolver = { path = "../pulse-resolver" }
 pulse-runtime = { path = "../pulse-runtime" }
 pulse-server = { path = "../pulse-server", features = ["testkit"] }
 pulse-tls = { path = "../pulse-tls", features = ["http2", "http3", "doq"] }

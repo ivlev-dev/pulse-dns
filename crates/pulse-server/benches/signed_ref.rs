@@ -219,7 +219,7 @@ fn main() {
         ] {
             let stats = measure(iterations, || {
                 engine
-                    .respond_into(&request, Transport::Udp, &mut out, &mut scratch)
+                    .respond_into(&request, Transport::Udp, None, &mut out, &mut scratch)
                     .expect("full path");
             });
             print_row(&format!("{label} {case} | full"), &stats);
@@ -230,7 +230,7 @@ fn main() {
             let parsed = MessageRef::decode_simple_edns(&wire).expect("simple query");
             let stats = measure(iterations, || {
                 engine
-                    .respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+                    .respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
                     .expect("zero-copy");
             });
             print_row(&format!("{label} {case} | zero-copy"), &stats);

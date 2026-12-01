@@ -5,10 +5,11 @@ mod common;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::thread;
 use std::time::Duration;
 
 use pulse_dns::{
-    DecodeLimits, EncodeOptions, Message, Name, Question, Rclass, Rcode, Rdata, Rtype,
+    DecodeLimits, EncodeOptions, Message, Name, Question, Rclass, Rcode, Rdata, Record, Rtype, Ttl,
 };
 use pulsed::config::Config;
 use pulsed::server::{ApiOptions, Server};
@@ -835,5 +836,376 @@ fn managed_tsig_keys_crud_scopes_and_dynamic_update() {
     let raw = managed_update("dynamic.example.com.", "192.0.2.201", 91, &key);
     assert_eq!(send_managed_update(&server, &raw), Rcode::NOTAUTH);
 
+    server.shutdown().expect("shutdown");
+}
+
+fn create_serving_zone(api: SocketAddr, bearer: &str, origin: &str, zone_path: &str) {
+    let created = request(
+        api,
+        "PUT",
+        zone_path,
+        &[("Authorization", bearer), ("If-None-Match", "*")],
+        Some(br#"{"kind":"primary","default_ttl":3600}"#),
+    );
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    for (rr_type, record) in [
+        (
+            "SOA",
+            format!("ns1.{origin} hostmaster.{origin} 1 3600 600 604800 300"),
+        ),
+        ("NS", format!("ns1.{origin}")),
+        ("A", "192.0.2.10".to_owned()),
+    ] {
+        let owner = if rr_type == "A" {
+            format!("www.{origin}")
+        } else {
+            origin.to_owned()
+        };
+        let path = format!("{zone_path}/records/{owner}/{rr_type}");
+        let body = format!(r#"{{"ttl":3600,"records":["{record}"]}}"#);
+        let created = request(
+            api,
+            "PUT",
+            &path,
+            &[("Authorization", bearer)],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(
+            created.status,
+            201,
+            "{rr_type}: {}",
+            String::from_utf8_lossy(&created.body)
+        );
+    }
+}
+
+#[test]
+fn per_zone_allow_query_acl_refuses_denied_source() {
+    let (_zone, config) = test_config();
+    let mut server = Server::start_with_api(
+        &config,
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec![ORIGIN.to_owned()],
+        }),
+    )
+    .expect("start DNS+API");
+    let api = server.api_addr().expect("api enabled");
+    let bearer = auth();
+    create_serving_zone(api, &bearer, ORIGIN, ZONE_PATH);
+
+    let response = dns_query(&server, "www.dynamic.test.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+
+    let denied = request(
+        api,
+        "PATCH",
+        &format!("{ZONE_PATH}/settings"),
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(br#"{"allow_query":["192.0.2.1/32"]}"#),
+    );
+    assert_eq!(
+        denied.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&denied.body)
+    );
+    let response = dns_query(&server, "www.dynamic.test.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::REFUSED);
+
+    let allowed = request(
+        api,
+        "PATCH",
+        &format!("{ZONE_PATH}/settings"),
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(br#"{"allow_query":["127.0.0.1/32"]}"#),
+    );
+    assert_eq!(
+        allowed.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&allowed.body)
+    );
+    let response = dns_query(&server, "www.dynamic.test.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(response.answers().len(), 1);
+
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn forward_zone_uses_configured_upstream() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").expect("upstream socket");
+    let upstream_addr = upstream.local_addr().expect("upstream addr");
+    let upstream_thread = thread::spawn(move || {
+        for _ in 0..4 {
+            let mut buffer = [0_u8; 4096];
+            let Ok((length, peer)) = upstream.recv_from(&mut buffer) else {
+                return;
+            };
+            let Ok(request) = Message::decode(&buffer[..length], &DecodeLimits::default()) else {
+                continue;
+            };
+            let question = request.questions().first().expect("question").clone();
+            let mut response = Message::response(&request);
+            response.set_rcode(Rcode::NOERROR);
+            response.set_flags(response.flags().with_ra(true).with_qr(true));
+            response.add_answer(
+                Record::new(
+                    question.qname().clone(),
+                    question.qtype(),
+                    question.qclass(),
+                    Ttl::new(60).expect("ttl"),
+                    Rdata::A("203.0.113.7".parse().expect("ipv4")),
+                )
+                .expect("record"),
+            );
+            let bytes = response
+                .encode(&EncodeOptions::compressed())
+                .expect("upstream encode");
+            upstream.send_to(&bytes, peer).expect("upstream send");
+        }
+    });
+
+    let (_zone, config) = test_config();
+    let mut server = Server::start_with_api(
+        &config,
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec!["forward.test.".to_owned()],
+        }),
+    )
+    .expect("start DNS+API");
+    let api = server.api_addr().expect("api enabled");
+    let bearer = auth();
+
+    let created = request(
+        api,
+        "PUT",
+        "/api/v1/zones/forward.test.",
+        &[("Authorization", &bearer), ("If-None-Match", "*")],
+        Some(br#"{"kind":"forward","default_ttl":3600}"#),
+    );
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+
+    let patched = request(
+        api,
+        "PATCH",
+        "/api/v1/zones/forward.test./settings",
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(format!(r#"{{"forward_upstreams":["{upstream_addr}"]}}"#).as_bytes()),
+    );
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+
+    let response = dns_query(&server, "www.forward.test.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(response.answers().len(), 1);
+    assert_eq!(
+        response.answers()[0].rdata(),
+        &Rdata::A("203.0.113.7".parse().expect("ipv4"))
+    );
+
+    server.shutdown().expect("shutdown");
+    drop(server);
+    let mut server = Server::start_with_api(
+        &config,
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec!["forward.test.".to_owned()],
+        }),
+    )
+    .expect("restart DNS+API");
+    let response = dns_query(&server, "www.forward.test.", Rtype::A);
+    assert_eq!(response.rcode(), Rcode::NOERROR);
+    assert_eq!(
+        response.answers()[0].rdata(),
+        &Rdata::A("203.0.113.7".parse().expect("ipv4"))
+    );
+
+    upstream_thread.join().expect("upstream thread");
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn allow_query_survives_restart() {
+    let (_zone, config) = test_config();
+    let api_options = || {
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec![ORIGIN.to_owned()],
+        })
+    };
+    let mut server = Server::start_with_api(&config, api_options()).expect("start DNS+API");
+    let api = server.api_addr().expect("api enabled");
+    let bearer = auth();
+    create_serving_zone(api, &bearer, ORIGIN, ZONE_PATH);
+    let patched = request(
+        api,
+        "PATCH",
+        &format!("{ZONE_PATH}/settings"),
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(br#"{"allow_query":["192.0.2.1/32"]}"#),
+    );
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+    assert_eq!(
+        dns_query(&server, "www.dynamic.test.", Rtype::A).rcode(),
+        Rcode::REFUSED
+    );
+    server.shutdown().expect("shutdown");
+    drop(server);
+
+    let mut server = Server::start_with_api(&config, api_options()).expect("restart DNS+API");
+    assert_eq!(
+        dns_query(&server, "www.dynamic.test.", Rtype::A).rcode(),
+        Rcode::REFUSED
+    );
+    let settings = request(
+        server.api_addr().expect("api enabled"),
+        "GET",
+        &format!("{ZONE_PATH}/settings"),
+        &[("Authorization", &bearer)],
+        None,
+    );
+    assert_eq!(
+        settings.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&settings.body)
+    );
+    assert_eq!(
+        settings.json()["allow_query"][0].as_str(),
+        Some("192.0.2.1/32")
+    );
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn forward_zone_respects_per_zone_allow_query() {
+    let (_zone, config) = test_config();
+    let mut server = Server::start_with_api(
+        &config,
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec!["forward.test.".to_owned()],
+        }),
+    )
+    .expect("start DNS+API");
+    let api = server.api_addr().expect("api enabled");
+    let bearer = auth();
+    let created = request(
+        api,
+        "PUT",
+        "/api/v1/zones/forward.test.",
+        &[("Authorization", &bearer), ("If-None-Match", "*")],
+        Some(br#"{"kind":"forward","default_ttl":3600}"#),
+    );
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let patched = request(
+        api,
+        "PATCH",
+        "/api/v1/zones/forward.test./settings",
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(br#"{"allow_query":["192.0.2.1/32"],"forward_upstreams":["127.0.0.1:9"]}"#),
+    );
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+    assert_eq!(
+        dns_query(&server, "www.forward.test.", Rtype::A).rcode(),
+        Rcode::REFUSED
+    );
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn large_forward_upstreams_survive_restart() {
+    let (_zone, config) = test_config();
+    let api_options = || {
+        Some(ApiOptions {
+            listen: "127.0.0.1:0".parse().expect("api"),
+            token: TOKEN.to_owned(),
+            scopes: vec!["forward.test.".to_owned()],
+        })
+    };
+    let upstreams = (0..16)
+        .map(|index| format!("https://resolver{index}.example/{}", "a".repeat(180)))
+        .collect::<Vec<_>>();
+    let mut server = Server::start_with_api(&config, api_options()).expect("start DNS+API");
+    let api = server.api_addr().expect("api enabled");
+    let bearer = auth();
+    let created = request(
+        api,
+        "PUT",
+        "/api/v1/zones/forward.test.",
+        &[("Authorization", &bearer), ("If-None-Match", "*")],
+        Some(br#"{"kind":"forward","default_ttl":3600}"#),
+    );
+    assert_eq!(created.status, 201);
+    let body = serde_json::json!({ "forward_upstreams": upstreams }).to_string();
+    let patched = request(
+        api,
+        "PATCH",
+        "/api/v1/zones/forward.test./settings",
+        &[("Authorization", &bearer), ("If-Match", "*")],
+        Some(body.as_bytes()),
+    );
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+    server.shutdown().expect("shutdown");
+    drop(server);
+
+    let mut server = Server::start_with_api(&config, api_options()).expect("restart");
+    let settings = request(
+        server.api_addr().expect("api enabled"),
+        "GET",
+        "/api/v1/zones/forward.test./settings",
+        &[("Authorization", &bearer)],
+        None,
+    );
+    assert_eq!(settings.status, 200);
+    let values = settings.json()["forward_upstreams"]
+        .as_array()
+        .expect("array")
+        .clone();
+    assert_eq!(values.len(), 16);
+    assert_eq!(values[0].as_str(), Some(upstreams[0].as_str()));
+    assert_eq!(values[15].as_str(), Some(upstreams[15].as_str()));
     server.shutdown().expect("shutdown");
 }

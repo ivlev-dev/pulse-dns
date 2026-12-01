@@ -146,8 +146,23 @@ impl TlsTransports {
             {
                 return Some(response);
             }
+            if admin.has_forward_zones() {
+                let run = || admin.handle_forward(request, Transport::Tcp, Some(peer.ip()));
+                let response = match tokio::runtime::Handle::try_current() {
+                    Ok(handle)
+                        if handle.runtime_flavor()
+                            == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    {
+                        tokio::task::block_in_place(run)
+                    }
+                    _ => run(),
+                };
+                if let Some(response) = response {
+                    return Some(response);
+                }
+            }
             let engine = admin.engine();
-            dns::respond(request, Transport::Tcp, &engine, &stats)
+            dns::respond(request, Transport::Tcp, Some(peer.ip()), &engine, &stats)
         });
 
         let dot = match config.dot_listen {

@@ -179,28 +179,67 @@ pub struct ZoneMetaInput {
 }
 
 /// Настройки зоны.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneSettings {
     /// TTL по умолчанию.
     pub default_ttl: Ttl,
     /// Denial-of-existence.
     pub denial: Denial,
+    /// ACL клиентов, которым разрешены запросы к зоне (CIDR).
+    ///
+    /// Пустой список означает «без ограничений».
+    pub allow_query: Vec<String>,
+    /// Upstream-адреса forward-зоны (только `ZoneKind::Forward`).
+    pub forward_upstreams: Vec<String>,
 }
 
 /// Частичное изменение настроек зоны.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZoneSettingsPatch {
     /// Новый TTL по умолчанию.
     pub default_ttl: Option<Ttl>,
     /// Новая политика denial.
     pub denial: Option<Denial>,
+    /// Новый ACL запросов; `Some(vec![])` очищает ограничение.
+    pub allow_query: Option<Vec<String>>,
+    /// Новые upstream-адреса forward-зоны; `Some(vec![])` очищает список.
+    pub forward_upstreams: Option<Vec<String>>,
 }
 
 impl ZoneSettingsPatch {
     /// Есть ли хотя бы одно изменение.
-    pub const fn is_empty(&self) -> bool {
-        self.default_ttl.is_none() && self.denial.is_none()
+    pub fn is_empty(&self) -> bool {
+        self.default_ttl.is_none()
+            && self.denial.is_none()
+            && self.allow_query.is_none()
+            && self.forward_upstreams.is_none()
     }
+}
+
+/// Максимум upstream-адресов forward-зоны в домене.
+pub const MAX_FORWARD_UPSTREAMS: usize = 16;
+
+/// Проверяет строку как CIDR-префикс (`addr/prefix`).
+pub fn is_cidr(value: &str) -> bool {
+    let Some((addr, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    if addr.is_empty() || prefix.is_empty() || prefix.starts_with('+') {
+        return false;
+    }
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match addr.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
+        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
+}
+
+/// Проверяет upstream-адрес forward-зоны (непустая строка без пробелов).
+pub fn is_forward_upstream(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_whitespace)
 }
 
 /// Настройки зоны вместе с ETag/версией.

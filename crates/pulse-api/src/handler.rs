@@ -27,10 +27,10 @@ use crate::journal::{
 };
 use crate::metrics::Metrics;
 use crate::port::{
-    AllowAll, Denial, ImportMode, KeyRotationView, ListRrsets, ListZones, Precondition,
-    Preconditions, RolloverRequest, RrsetInput, RrsetPatch, RrsetPatchOutcome, SerialUpdate,
-    TransferKind, TransferRequest, ZoneAdmin, ZoneAllow, ZoneKind, ZoneMetaInput,
-    ZoneSettingsPatch, ZoneView,
+    AllowAll, Denial, ImportMode, KeyRotationView, ListRrsets, ListZones, MAX_FORWARD_UPSTREAMS,
+    Precondition, Preconditions, RolloverRequest, RrsetInput, RrsetPatch, RrsetPatchOutcome,
+    SerialUpdate, TransferKind, TransferRequest, ZoneAdmin, ZoneAllow, ZoneKind, ZoneMetaInput,
+    ZoneSettingsPatch, ZoneView, is_cidr, is_forward_upstream,
 };
 use crate::problem::Problem;
 use crate::query::{Query, decode_path_segments, parse_limit};
@@ -1922,7 +1922,11 @@ impl Api {
     ) -> Result<HttpResponse, Problem> {
         let value = self.json_body(request, instance, request_id)?;
         let body: SettingsPatchBody = deserialize(value, instance, request_id)?;
-        if body.default_ttl.is_none() && body.denial.is_none() {
+        if body.default_ttl.is_none()
+            && body.denial.is_none()
+            && body.allow_query.is_none()
+            && body.forward_upstreams.is_none()
+        {
             return Err(validation(
                 instance,
                 request_id,
@@ -1955,15 +1959,67 @@ impl Api {
             })?),
             None => None,
         };
+        if let Some(allow_query) = &body.allow_query {
+            for (index, value) in allow_query.iter().enumerate() {
+                if !is_cidr(value) {
+                    return Err(validation(
+                        instance,
+                        request_id,
+                        &format!("/allow_query/{index}"),
+                        "invalid-cidr",
+                        "allow_query entries must be valid CIDR prefixes",
+                    ));
+                }
+            }
+        }
+        if let Some(forward_upstreams) = &body.forward_upstreams {
+            let zone = self
+                .store
+                .get_zone(origin)
+                .map_err(|error| Problem::from_admin(error, instance, request_id))?;
+            if zone.kind != ZoneKind::Forward {
+                return Err(validation(
+                    instance,
+                    request_id,
+                    "/forward_upstreams",
+                    "forward-upstreams-not-allowed",
+                    "forward_upstreams is allowed only for forward zones",
+                ));
+            }
+            if forward_upstreams.is_empty() || forward_upstreams.len() > MAX_FORWARD_UPSTREAMS {
+                return Err(validation(
+                    instance,
+                    request_id,
+                    "/forward_upstreams",
+                    "forward-upstreams-count",
+                    "forward_upstreams must contain 1..=16 entries",
+                ));
+            }
+            for (index, value) in forward_upstreams.iter().enumerate() {
+                if !is_forward_upstream(value) {
+                    return Err(validation(
+                        instance,
+                        request_id,
+                        &format!("/forward_upstreams/{index}"),
+                        "invalid-forward-upstream",
+                        "forward_upstreams entries must be non-empty without whitespace",
+                    ));
+                }
+            }
+        }
         let patch = ZoneSettingsPatch {
             default_ttl,
             denial,
+            allow_query: body.allow_query,
+            forward_upstreams: body.forward_upstreams,
         };
         let preconditions = preconditions(request, instance, request_id)?;
         let operation = JournalOp::PatchSettings {
             origin: origin.to_string(),
             default_ttl: default_ttl.map(Ttl::as_u32),
             denial: denial.map(Denial::as_str).map(str::to_owned),
+            allow_query: patch.allow_query.clone(),
+            forward_upstreams: patch.forward_upstreams.clone(),
         };
         self.journaled(
             mutation,
@@ -2458,6 +2514,8 @@ fn settings_json(settings: &crate::port::ZoneSettingsView) -> Value {
         "zone": settings.zone.to_string(),
         "default_ttl": settings.settings.default_ttl.as_u32(),
         "denial": settings.settings.denial.as_str(),
+        "allow_query": settings.settings.allow_query.clone(),
+        "forward_upstreams": settings.settings.forward_upstreams.clone(),
         "version": settings.version,
         "updated_at": rfc3339(settings.updated_at),
     })
@@ -3127,6 +3185,8 @@ struct RrsetPatchBody {
 struct SettingsPatchBody {
     default_ttl: Option<u32>,
     denial: Option<String>,
+    allow_query: Option<Vec<String>>,
+    forward_upstreams: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]

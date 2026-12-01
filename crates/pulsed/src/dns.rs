@@ -6,6 +6,7 @@
 //! (DoT/DoH/DoQ в `pulse-tls`).
 
 use std::cell::RefCell;
+use std::net::IpAddr;
 
 use pulse_dns::DecodeLimits;
 use pulse_dns::{
@@ -28,6 +29,7 @@ thread_local! {
 pub(crate) fn respond_into(
     request: &[u8],
     transport: Transport,
+    source: Option<IpAddr>,
     engine: &QueryEngine,
     stats: &Stats,
     out: &mut [u8],
@@ -42,7 +44,7 @@ pub(crate) fn respond_into(
     if let Some(parsed) = MessageRef::decode_simple_edns(request) {
         let fast = SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            engine.respond_ref_into(&parsed, transport, out, &mut scratch)
+            engine.respond_ref_into(&parsed, transport, source, out, &mut scratch)
         });
         if let Some(len) = fast {
             match transport {
@@ -68,7 +70,7 @@ pub(crate) fn respond_into(
     }
     let outcome = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
-        engine.respond_into(&message, transport, out, &mut scratch)
+        engine.respond_into(&message, transport, source, out, &mut scratch)
     });
     if let Ok(len) = outcome {
         stats.response();
@@ -86,6 +88,7 @@ pub(crate) fn respond_into(
 pub(crate) fn respond(
     request: &[u8],
     transport: Transport,
+    source: Option<IpAddr>,
     engine: &QueryEngine,
     stats: &Stats,
 ) -> Option<Vec<u8>> {
@@ -104,7 +107,7 @@ pub(crate) fn respond(
         Transport::Udp => stats.udp_query(),
         Transport::Tcp => stats.tcp_query(),
     }
-    let response = engine.respond(&message, transport);
+    let response = engine.respond(&message, transport, source);
     if let Ok(bytes) = response.encode(&EncodeOptions::compressed()) {
         stats.response();
         Some(bytes)
@@ -217,7 +220,7 @@ mod tests {
         );
         let bytes = query.encode(&EncodeOptions::compressed()).unwrap();
         let mut out = [0_u8; 4096];
-        let len = respond_into(&bytes, Transport::Udp, &engine(), &stats, &mut out).unwrap();
+        let len = respond_into(&bytes, Transport::Udp, None, &engine(), &stats, &mut out).unwrap();
         let decoded = Message::decode(&out[..len], &DecodeLimits::default()).unwrap();
         assert_eq!(decoded.id(), 7);
         assert_eq!(decoded.answers().len(), 1);
@@ -234,9 +237,9 @@ mod tests {
             Question::new(Name::parse("example.com.").unwrap(), Rtype::SOA, Rclass::IN),
         );
         let bytes = query.encode(&EncodeOptions::compressed()).unwrap();
-        let owned = respond(&bytes, Transport::Udp, &engine, &stats).unwrap();
+        let owned = respond(&bytes, Transport::Udp, None, &engine, &stats).unwrap();
         let mut out = [0_u8; 4096];
-        let len = respond_into(&bytes, Transport::Udp, &engine, &stats, &mut out).unwrap();
+        let len = respond_into(&bytes, Transport::Udp, None, &engine, &stats, &mut out).unwrap();
         assert_eq!(&out[..len], owned.as_slice());
     }
 
@@ -253,9 +256,9 @@ mod tests {
             ),
         );
         let bytes = query.encode(&EncodeOptions::compressed()).unwrap();
-        let owned = respond(&bytes, Transport::Udp, &engine, &stats).unwrap();
+        let owned = respond(&bytes, Transport::Udp, None, &engine, &stats).unwrap();
         let mut out = [0_u8; 4096];
-        let len = respond_into(&bytes, Transport::Udp, &engine, &stats, &mut out).unwrap();
+        let len = respond_into(&bytes, Transport::Udp, None, &engine, &stats, &mut out).unwrap();
         assert_eq!(&out[..len], owned.as_slice());
     }
 
@@ -273,9 +276,9 @@ mod tests {
         );
         query.set_edns(Some(pulse_dns::Edns::new(1232)));
         let bytes = query.encode(&EncodeOptions::compressed()).unwrap();
-        let owned = respond(&bytes, Transport::Udp, &engine, &stats).unwrap();
+        let owned = respond(&bytes, Transport::Udp, None, &engine, &stats).unwrap();
         let mut out = [0_u8; 4096];
-        let len = respond_into(&bytes, Transport::Udp, &engine, &stats, &mut out).unwrap();
+        let len = respond_into(&bytes, Transport::Udp, None, &engine, &stats, &mut out).unwrap();
         assert_eq!(&out[..len], owned.as_slice());
         let decoded = Message::decode(&out[..len], &DecodeLimits::default()).unwrap();
         let edns = decoded.edns().expect("OPT echoed");
@@ -291,7 +294,7 @@ mod tests {
         bytes[4] = 0;
         bytes[5] = 1;
         let mut out = [0_u8; 4096];
-        let len = respond_into(&bytes, Transport::Udp, &engine(), &stats, &mut out).unwrap();
+        let len = respond_into(&bytes, Transport::Udp, None, &engine(), &stats, &mut out).unwrap();
         let decoded = Message::decode(&out[..len], &DecodeLimits::default()).unwrap();
         assert_eq!(decoded.id(), 0x1234);
         assert_eq!(decoded.rcode(), Rcode::FORMERR);
@@ -302,7 +305,17 @@ mod tests {
     fn short_packet_is_dropped() {
         let stats = Stats::new();
         let mut out = [0_u8; 4096];
-        assert!(respond_into(&[1, 2, 3], Transport::Udp, &engine(), &stats, &mut out).is_none());
+        assert!(
+            respond_into(
+                &[1, 2, 3],
+                Transport::Udp,
+                None,
+                &engine(),
+                &stats,
+                &mut out
+            )
+            .is_none()
+        );
         assert_eq!(stats.snapshot().decode_errors, 1);
     }
 
@@ -313,6 +326,6 @@ mod tests {
         bytes[2] = 0x80;
         bytes[5] = 1; // QDCOUNT = 1 without a question: decode fails.
         let mut out = [0_u8; 4096];
-        assert!(respond_into(&bytes, Transport::Udp, &engine(), &stats, &mut out).is_none());
+        assert!(respond_into(&bytes, Transport::Udp, None, &engine(), &stats, &mut out).is_none());
     }
 }

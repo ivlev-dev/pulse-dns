@@ -63,6 +63,7 @@ impl Fixture {
         let fast = self.engine.respond_ref_into(
             &parsed,
             transport,
+            None,
             &mut self.fast,
             &mut self.fast_scratch,
         );
@@ -71,13 +72,14 @@ impl Fixture {
             .respond_into(
                 request,
                 transport,
+                None,
                 &mut self.legacy,
                 &mut self.legacy_scratch,
             )
             .unwrap_or_else(|error| panic!("{label}: streaming path failed: {error}"));
         let owned = self
             .engine
-            .respond(request, transport)
+            .respond(request, transport, None)
             .encode(&EncodeOptions::compressed())
             .unwrap_or_else(|error| panic!("{label}: owned path failed: {error}"));
         assert_eq!(
@@ -412,7 +414,7 @@ fn edns_badvers_falls_back() {
     );
     let response = fixture
         .engine
-        .respond(&request, Transport::Udp)
+        .respond(&request, Transport::Udp, None)
         .encode(&EncodeOptions::compressed())
         .expect("badvers encode");
     let decoded = Message::decode(&response, &DecodeLimits::default()).expect("decode");
@@ -453,13 +455,13 @@ proptest::proptest! {
         let parsed = MessageRef::decode_simple_edns(&wire).expect("simple");
         let fast = fixture.engine.respond_ref_into(
             &parsed,
-            Transport::Udp,
+            Transport::Udp, None,
             &mut fixture.fast,
             &mut fixture.fast_scratch,
         );
         if let Some(len) = fast {
             let legacy_len = fixture.engine
-                .respond_into(&request, Transport::Udp, &mut fixture.legacy, &mut fixture.legacy_scratch)
+                .respond_into(&request, Transport::Udp, None, &mut fixture.legacy, &mut fixture.legacy_scratch)
                 .expect("streaming");
             proptest::prop_assert_eq!(&fixture.fast[..len], &fixture.legacy[..legacy_len],
                 "{} {}", qname, qtype);

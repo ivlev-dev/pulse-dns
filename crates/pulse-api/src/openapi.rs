@@ -574,6 +574,16 @@ pub(crate) fn document() -> Value {
                         "zone": { "type": "string" },
                         "default_ttl": { "type": "integer" },
                         "denial": { "type": "string", "enum": ["nsec", "nsec3"] },
+                        "allow_query": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "CIDR prefixes allowed to query the zone; empty means unrestricted."
+                        },
+                        "forward_upstreams": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Upstream addresses of a forward zone."
+                        },
                         "version": { "type": "integer" },
                         "updated_at": { "type": "string", "format": "date-time" }
                     }
@@ -582,7 +592,19 @@ pub(crate) fn document() -> Value {
                     "type": "object",
                     "properties": {
                         "default_ttl": { "type": "integer" },
-                        "denial": { "type": "string", "enum": ["nsec", "nsec3"] }
+                        "denial": { "type": "string", "enum": ["nsec", "nsec3"] },
+                        "allow_query": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "CIDR prefixes allowed to query the zone; empty clears the restriction."
+                        },
+                        "forward_upstreams": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "items": { "type": "string" },
+                            "description": "Upstream addresses of a forward zone."
+                        }
                     }
                 },
                 "SerialUpdate": {

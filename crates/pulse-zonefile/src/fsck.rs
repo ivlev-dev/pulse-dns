@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use crate::consts::{MAX_OVERFLOW_PAGES, PAGE_TYPE_ZONE_META};
 use crate::errors::{CorruptDetail, CorruptKind, ZoneFileError};
 use crate::freelist::Freelist;
-use crate::key::{Key, T_NODE, T_ZONE_ENTRY, compare_validated};
+use crate::key::{Key, T_NODE, T_ZONE_ENTRY, T_ZONE_EXTRA, compare_validated};
 use crate::node::{DecodedBranch, DecodedLeaf, DecodedValue, ValueKind, ZONE_ENTRY_BYTES};
 use crate::page::PageHeader;
 use crate::tree::{BTree, PageIo, ZoneTree};
@@ -151,6 +151,7 @@ fn walk_catalog(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn walk_catalog_page(
     zonefile: &ZoneFile,
     page_no: u32,
@@ -179,6 +180,16 @@ fn walk_catalog_page(
             }
             *previous = Some(key);
             let value = leaf.value(index)?;
+            if key.rr_type() == T_ZONE_EXTRA {
+                if !matches!(value, DecodedValue::Rrset { .. }) {
+                    return Err(ZoneFileError::corrupt(
+                        CorruptKind::BadZoneMeta,
+                        Some(page_no),
+                        CorruptDetail::ZoneMetaField,
+                    ));
+                }
+                continue;
+            }
             let DecodedValue::ZoneEntry(bytes) = value else {
                 return Err(ZoneFileError::corrupt(
                     CorruptKind::BadZoneMeta,

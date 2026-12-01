@@ -354,6 +354,10 @@ pub(crate) enum JournalOp {
         default_ttl: Option<u32>,
         /// Новая политика denial.
         denial: Option<String>,
+        /// Новый ACL запросов.
+        allow_query: Option<Vec<String>>,
+        /// Новые upstream-адреса forward-зоны.
+        forward_upstreams: Option<Vec<String>>,
     },
 }
 
@@ -1112,6 +1116,8 @@ impl IntentRecord {
                 origin,
                 default_ttl,
                 denial,
+                allow_query,
+                forward_upstreams,
             } => {
                 let origin = parse_name(origin)?;
                 let default_ttl = default_ttl
@@ -1128,6 +1134,8 @@ impl IntentRecord {
                 let patch = ZoneSettingsPatch {
                     default_ttl,
                     denial,
+                    allow_query: allow_query.clone(),
+                    forward_upstreams: forward_upstreams.clone(),
                 };
                 let view = store.patch_settings(&origin, &patch, &preconditions)?;
                 Ok(view.version)
@@ -1246,6 +1254,8 @@ impl JournalOp {
                 origin,
                 default_ttl,
                 denial,
+                allow_query,
+                forward_upstreams,
             } => {
                 let origin = parse_name(origin)?;
                 match store.get_settings(&origin) {
@@ -1255,7 +1265,17 @@ impl JournalOp {
                         let denial_ok = denial
                             .as_deref()
                             .is_none_or(|denial| view.settings.denial.as_str() == denial);
-                        Ok((ttl_ok && denial_ok).then_some(view.version))
+                        let allow_query_ok = allow_query
+                            .as_ref()
+                            .is_none_or(|allow_query| view.settings.allow_query == *allow_query);
+                        let forward_upstreams_ok =
+                            forward_upstreams.as_ref().is_none_or(|forward_upstreams| {
+                                view.settings.forward_upstreams == *forward_upstreams
+                            });
+                        Ok(
+                            (ttl_ok && denial_ok && allow_query_ok && forward_upstreams_ok)
+                                .then_some(view.version),
+                        )
                     }
                     Err(AdminError::NotFound(_)) => Ok(None),
                     Err(error) => Err(error),

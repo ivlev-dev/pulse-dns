@@ -91,7 +91,7 @@
 //!     0x1234,
 //!     Question::new(origin, Rtype::A, Rclass::IN),
 //! );
-//! let response = engine.respond(&query, Transport::Udp);
+//! let response = engine.respond(&query, Transport::Udp, None);
 //! assert_eq!(response.id(), 0x1234);
 //! assert_eq!(response.answers().len(), 1);
 //! # Ok(())

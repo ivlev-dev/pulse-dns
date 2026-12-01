@@ -148,6 +148,10 @@ pub(crate) struct ZoneEntry {
     pub created_unix_ns: u64,
     /// Время последнего изменения (unix ns).
     pub updated_unix_ns: u64,
+    /// ACL запросов зоны (CIDR).
+    pub allow_query: Vec<String>,
+    /// Upstream-адреса forward-зоны.
+    pub forward_upstreams: Vec<String>,
 }
 
 /// Зона в кэше каталога (без головы; версия читается при обращении).
@@ -157,6 +161,8 @@ struct CatalogEntry {
     apex: NameRle,
     zone_seq: u32,
     meta: ZoneMetaV2,
+    allow_query: Vec<String>,
+    forward_upstreams: Vec<String>,
 }
 
 /// Кэш каталога: `origin → zone_seq` и пользовательские метаданные.
@@ -322,6 +328,8 @@ impl ZoneStore {
                     apex: info.origin,
                     zone_seq: info.zone_seq,
                     meta: info.meta,
+                    allow_query: info.allow_query,
+                    forward_upstreams: info.forward_upstreams,
                 },
             );
         }
@@ -443,6 +451,8 @@ impl ZoneStore {
             denial: entry.meta.denial,
             created_unix_ns: entry.meta.created_unix_ns,
             updated_unix_ns: entry.meta.updated_unix_ns,
+            allow_query: entry.allow_query,
+            forward_upstreams: entry.forward_upstreams,
         })
     }
 
@@ -537,6 +547,8 @@ impl ZoneStore {
             apex,
             zone_seq,
             meta,
+            allow_query: Vec::new(),
+            forward_upstreams: Vec::new(),
         };
         cache.entries.insert(origin.clone(), entry.clone());
         self.head_entry(entry)
@@ -567,6 +579,27 @@ impl ZoneStore {
             .map_err(|error| self.error("update zone metadata", &error))?;
         if let Some(entry) = cache.entries.get_mut(origin) {
             entry.meta = meta;
+        }
+        Ok(())
+    }
+
+    /// Обновляет ACL и forward-upstreams зоны (sidecar-файл).
+    pub(crate) fn update_zone_extra(
+        &self,
+        origin: &Name,
+        allow_query: Vec<String>,
+        forward_upstreams: Vec<String>,
+    ) -> Result<(), String> {
+        let apex = name_to_rle(origin).map_err(|error| error.to_string())?;
+        let mut cache = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut zones =
+            ParallelZones::open(&self.store).map_err(|error| self.error("open catalog", &error))?;
+        zones
+            .set_zone_extra(&apex, allow_query.clone(), forward_upstreams.clone())
+            .map_err(|error| self.error("update zone extra", &error))?;
+        if let Some(entry) = cache.entries.get_mut(origin) {
+            entry.allow_query = allow_query;
+            entry.forward_upstreams = forward_upstreams;
         }
         Ok(())
     }
@@ -1307,6 +1340,8 @@ pub(crate) struct FileZoneView {
     soa: Option<Rrset>,
     ns: Option<Rrset>,
     state: ServerZoneState,
+    /// ACL клиентов, которым разрешены запросы к зоне (`None` — все).
+    allow_query: Option<Arc<pulse_tls::Acl>>,
     /// Ленивый индекс denial-записей, ключ — версия снапшота зоны.
     denial_index: Mutex<Option<Arc<DenialIndex>>>,
 }
@@ -1317,6 +1352,7 @@ impl FileZoneView {
         store: Arc<ZoneStore>,
         entry: &ZoneEntry,
         state: ServerZoneState,
+        allow_query: &[String],
     ) -> Result<Self, String> {
         let soa = store
             .lookup(&entry.origin, &entry.origin, Rtype::SOA)?
@@ -1335,6 +1371,14 @@ impl FileZoneView {
         } else {
             state
         };
+        let allow_query = if allow_query.is_empty() {
+            None
+        } else {
+            Some(Arc::new(
+                pulse_tls::Acl::from_cidrs(allow_query)
+                    .unwrap_or_else(|_| pulse_tls::Acl::deny_all()),
+            ))
+        };
         Ok(Self {
             store,
             origin: entry.origin.clone(),
@@ -1342,6 +1386,7 @@ impl FileZoneView {
             soa,
             ns,
             state,
+            allow_query,
             denial_index: Mutex::new(None),
         })
     }
@@ -1699,6 +1744,12 @@ impl ZoneView for FileZoneView {
 
     fn state(&self) -> ServerZoneState {
         self.state
+    }
+
+    fn allows_query(&self, source: std::net::IpAddr) -> bool {
+        self.allow_query
+            .as_ref()
+            .is_none_or(|acl| acl.allows(source))
     }
 
     fn cache_identity(&self) -> Option<pulse_server::ZoneIdentity> {
@@ -2550,8 +2601,8 @@ mod tests {
             .zone_entry(&origin)
             .expect("entry")
             .expect("zone exists");
-        let view =
-            FileZoneView::new(Arc::clone(&store), &entry, ServerZoneState::Serving).expect("view");
+        let view = FileZoneView::new(Arc::clone(&store), &entry, ServerZoneState::Serving, &[])
+            .expect("view");
         Fixture { dir, store, view }
     }
 
@@ -2829,10 +2880,16 @@ mod tests {
                 .expect("query encode");
             let parsed = pulse_dns::MessageRef::decode_simple_edns(&wire).expect("simple query");
             let fast_len = engine
-                .respond_ref_into(&parsed, Transport::Udp, &mut fast, &mut scratch)
+                .respond_ref_into(&parsed, Transport::Udp, None, &mut fast, &mut scratch)
                 .unwrap_or_else(|| panic!("{label}: expected hot path"));
             let legacy_len = engine
-                .respond_into(&request, Transport::Udp, &mut legacy, &mut legacy_scratch)
+                .respond_into(
+                    &request,
+                    Transport::Udp,
+                    None,
+                    &mut legacy,
+                    &mut legacy_scratch,
+                )
                 .expect("full path");
             assert_eq!(
                 &fast[..fast_len],
@@ -2899,10 +2956,16 @@ mod tests {
                 .expect("query encode");
             let parsed = pulse_dns::MessageRef::decode_simple_edns(&wire).expect("simple");
             let fast_len = engine
-                .respond_ref_into(&parsed, Transport::Udp, &mut fast, &mut scratch)
+                .respond_ref_into(&parsed, Transport::Udp, None, &mut fast, &mut scratch)
                 .unwrap_or_else(|| panic!("{qname}: expected hot path"));
             let legacy_len = engine
-                .respond_into(&request, Transport::Udp, &mut legacy, &mut legacy_scratch)
+                .respond_into(
+                    &request,
+                    Transport::Udp,
+                    None,
+                    &mut legacy,
+                    &mut legacy_scratch,
+                )
                 .expect("full path");
             assert_eq!(&fast[..fast_len], &legacy[..legacy_len], "{qname}");
         }

@@ -18,7 +18,7 @@ use pulse_server::testkit::InMemoryZone;
 
 fn legacy_bytes(engine: &QueryEngine, request: &Message, transport: Transport) -> Vec<u8> {
     engine
-        .respond(request, transport)
+        .respond(request, transport, None)
         .encode(&EncodeOptions::compressed())
         .expect("legacy response encodes")
 }
@@ -32,7 +32,7 @@ fn streaming_bytes(
 ) -> Vec<u8> {
     let mut out = vec![0_u8; capacity];
     let len = engine
-        .respond_into(request, transport, &mut out, scratch)
+        .respond_into(request, transport, None, &mut out, scratch)
         .expect("streaming response");
     out.truncate(len);
     out
@@ -287,7 +287,7 @@ fn streaming_respects_small_caller_buffer() {
     let mut scratch = Scratch::new();
     let mut out = [0_u8; 512];
     let len = engine
-        .respond_into(&request, Transport::Udp, &mut out, &mut scratch)
+        .respond_into(&request, Transport::Udp, None, &mut out, &mut scratch)
         .expect("response in small buffer");
     assert!(len <= 512);
     let decoded = Message::decode(&out[..len], &pulse_dns::DecodeLimits::default())

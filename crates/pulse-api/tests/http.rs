@@ -862,6 +862,98 @@ fn settings_patch_requires_if_match_and_bumps_zone_etag() {
 }
 
 #[test]
+fn settings_patch_accepts_allow_query_and_forward_upstreams() {
+    let server = TestServer::start();
+    let addr = server.addr();
+    assert_eq!(create_zone(addr, "example.com.").status, 201);
+    let path = "/api/v1/zones/example.com./settings";
+    let settings = request(
+        addr,
+        "GET",
+        path,
+        &[("Authorization", &bearer(READER))],
+        None,
+    );
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["allow_query"], serde_json::json!([]));
+    assert_eq!(settings.json()["forward_upstreams"], serde_json::json!([]));
+    let etag = settings.header("etag").expect("etag").to_owned();
+
+    let patched = request(
+        addr,
+        "PATCH",
+        path,
+        &[("Authorization", &bearer(WRITER)), ("If-Match", &etag)],
+        Some(br#"{"allow_query":["10.0.0.0/8","2001:db8::/32"]}"#),
+    );
+    assert_eq!(patched.status, 200, "{}", patched.text());
+    assert_eq!(
+        patched.json()["allow_query"],
+        serde_json::json!(["10.0.0.0/8", "2001:db8::/32"])
+    );
+    let patched_etag = patched.header("etag").expect("etag").to_owned();
+
+    let invalid = request(
+        addr,
+        "PATCH",
+        path,
+        &[
+            ("Authorization", &bearer(WRITER)),
+            ("If-Match", &patched_etag),
+        ],
+        Some(br#"{"allow_query":["10.0.0.0"]}"#),
+    );
+    assert_eq!(invalid.status, 422, "{}", invalid.text());
+
+    let not_forward = request(
+        addr,
+        "PATCH",
+        path,
+        &[
+            ("Authorization", &bearer(WRITER)),
+            ("If-Match", &patched_etag),
+        ],
+        Some(br#"{"forward_upstreams":["192.0.2.53:53"]}"#),
+    );
+    assert_eq!(not_forward.status, 422, "{}", not_forward.text());
+
+    let forward = request(
+        addr,
+        "PUT",
+        "/api/v1/zones/forward.example.",
+        &[("Authorization", &bearer(ADMIN)), ("If-None-Match", "*")],
+        Some(br#"{"kind":"forward","default_ttl":3600}"#),
+    );
+    assert_eq!(forward.status, 201, "{}", forward.text());
+    let forward_etag = forward.header("etag").expect("etag").to_owned();
+    let forward_path = "/api/v1/zones/forward.example./settings";
+    let forward_settings = request(
+        addr,
+        "GET",
+        forward_path,
+        &[("Authorization", &bearer(READER))],
+        None,
+    );
+    let forward_settings_etag = forward_settings.header("etag").expect("etag");
+    assert_eq!(forward_settings_etag, forward_etag);
+    let patched = request(
+        addr,
+        "PATCH",
+        forward_path,
+        &[
+            ("Authorization", &bearer(WRITER)),
+            ("If-Match", &forward_etag),
+        ],
+        Some(br#"{"forward_upstreams":["192.0.2.53:53","tls://192.0.2.54:853"]}"#),
+    );
+    assert_eq!(patched.status, 200, "{}", patched.text());
+    assert_eq!(
+        patched.json()["forward_upstreams"],
+        serde_json::json!(["192.0.2.53:53", "tls://192.0.2.54:853"])
+    );
+}
+
+#[test]
 fn rate_limit_returns_429_and_headers() {
     let server = TestServer::start_with(|config| {
         config.rate_limit_per_sec = 1;

@@ -41,7 +41,7 @@ fn soa_authority(message: &Message) -> &pulse_dns::Record {
 fn exact_a_and_aaaa_answers() {
     let engine = example_engine();
 
-    let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().qr());
     assert!(response.flags().aa());
@@ -55,7 +55,7 @@ fn exact_a_and_aaaa_answers() {
         &Rdata::A("192.0.2.20".parse().expect("ipv4"))
     );
 
-    let response = engine.respond(&query("example.com", Rtype::AAAA), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::AAAA), Transport::Udp, None);
     assert_eq!(response.answers().len(), 1);
     assert_eq!(
         response.answers()[0].rdata(),
@@ -66,12 +66,12 @@ fn exact_a_and_aaaa_answers() {
 #[test]
 fn mx_and_txt_answers() {
     let engine = example_engine();
-    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 2);
     assert!(response.answers().iter().all(|r| r.rr_type() == Rtype::MX));
 
-    let response = engine.respond(&query("txt.example.com", Rtype::TXT), Transport::Udp);
+    let response = engine.respond(&query("txt.example.com", Rtype::TXT), Transport::Udp, None);
     assert_eq!(response.answers().len(), 1);
     let Rdata::Txt(text) = response.answers()[0].rdata() else {
         panic!("expected TXT");
@@ -82,7 +82,7 @@ fn mx_and_txt_answers() {
 #[test]
 fn cname_chain_inside_zone() {
     let engine = example_engine();
-    let response = engine.respond(&query("alias.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("alias.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
     assert_eq!(response.answers().len(), 2);
@@ -95,7 +95,11 @@ fn cname_chain_inside_zone() {
 #[test]
 fn cname_target_outside_zone_stops_chain() {
     let engine = example_engine();
-    let response = engine.respond(&query("external.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("external.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 1);
     assert_eq!(response.answers()[0].rr_type(), Rtype::CNAME);
@@ -105,7 +109,7 @@ fn cname_target_outside_zone_stops_chain() {
 #[test]
 fn cname_loop_is_servfail() {
     let engine = example_engine();
-    let response = engine.respond(&query("loop1.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("loop1.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert!(response.answers().is_empty());
 }
@@ -115,7 +119,7 @@ fn cname_chain_is_limited() {
     let mut zone = example_zone();
     insert_cname_chain(&mut zone, 20);
     let engine = engine_for(zone);
-    let response = engine.respond(&query("c0.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("c0.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 16);
     assert!(
@@ -130,7 +134,7 @@ fn cname_chain_is_limited() {
 fn wildcard_matches_multiple_labels() {
     let engine = example_engine();
     for qname in ["foo.wild.example.com", "foo.bar.wild.example.com"] {
-        let response = engine.respond(&query(qname, Rtype::A), Transport::Udp);
+        let response = engine.respond(&query(qname, Rtype::A), Transport::Udp, None);
         assert_eq!(response.rcode(), Rcode::NOERROR, "{qname}");
         assert!(response.flags().aa());
         assert_eq!(response.answers().len(), 1, "{qname}");
@@ -146,7 +150,11 @@ fn wildcard_matches_multiple_labels() {
 #[test]
 fn wildcard_nodata_has_soa() {
     let engine = example_engine();
-    let response = engine.respond(&query("foo.wild.example.com", Rtype::AAAA), Transport::Udp);
+    let response = engine.respond(
+        &query("foo.wild.example.com", Rtype::AAAA),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.answers().is_empty());
     let soa = soa_authority(&response);
@@ -175,11 +183,15 @@ fn wildcard_requires_closest_encloser() {
     .expect("wildcard");
     let engine = engine_for(zone);
 
-    let response = engine.respond(&query("foo.closest.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("foo.closest.test", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 1);
 
-    let response = engine.respond(&query("foo.sub.closest.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("foo.sub.closest.test", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NXDOMAIN);
     assert!(response.answers().is_empty());
 }
@@ -187,7 +199,11 @@ fn wildcard_requires_closest_encloser() {
 #[test]
 fn nxdomain_has_negative_soa() {
     let engine = example_engine();
-    let response = engine.respond(&query("nothere.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("nothere.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NXDOMAIN);
     assert!(response.flags().aa());
     assert!(response.answers().is_empty());
@@ -199,7 +215,7 @@ fn nxdomain_has_negative_soa() {
 #[test]
 fn nodata_has_negative_soa() {
     let engine = example_engine();
-    let response = engine.respond(&query("www.example.com", Rtype::AAAA), Transport::Udp);
+    let response = engine.respond(&query("www.example.com", Rtype::AAAA), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.answers().is_empty());
     let soa = soa_authority(&response);
@@ -209,7 +225,7 @@ fn nodata_has_negative_soa() {
 #[test]
 fn empty_non_terminal_is_nodata() {
     let engine = example_engine();
-    let response = engine.respond(&query("ent.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("ent.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.answers().is_empty());
     assert_eq!(response.authority().len(), 1);
@@ -218,7 +234,11 @@ fn empty_non_terminal_is_nodata() {
 #[test]
 fn delegation_referral_with_glue() {
     let engine = example_engine();
-    let response = engine.respond(&query("host.sub.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("host.sub.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(!response.flags().aa());
     assert!(response.answers().is_empty());
@@ -239,7 +259,11 @@ fn delegation_referral_with_glue() {
 fn delegation_includes_ds_only_with_do() {
     let engine = example_engine();
 
-    let response = engine.respond(&query("host.sub.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("host.sub.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert!(
         response
             .authority()
@@ -248,7 +272,7 @@ fn delegation_includes_ds_only_with_do() {
     );
 
     let request = edns_query("host.sub.example.com", Rtype::A, 1232, true);
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert!(!response.flags().aa());
     assert_eq!(response.authority().len(), 2);
     assert!(
@@ -271,6 +295,7 @@ fn ds_query_at_cut_is_authoritative() {
     let response = engine.respond(
         &edns_query("sub.example.com", Rtype::DS, 1232, true),
         Transport::Udp,
+        None,
     );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
@@ -282,7 +307,7 @@ fn ds_query_at_cut_is_authoritative() {
 #[test]
 fn ns_query_at_cut_is_referral() {
     let engine = example_engine();
-    let response = engine.respond(&query("sub.example.com", Rtype::NS), Transport::Udp);
+    let response = engine.respond(&query("sub.example.com", Rtype::NS), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(!response.flags().aa());
     assert!(response.answers().is_empty());
@@ -292,7 +317,7 @@ fn ns_query_at_cut_is_referral() {
 #[test]
 fn any_policy_synthesizes_hinfo() {
     let engine = example_engine();
-    let response = engine.respond(&query("example.com", Rtype::ANY), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::ANY), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
     assert_eq!(response.answers().len(), 1);
@@ -308,7 +333,11 @@ fn any_policy_synthesizes_hinfo() {
 #[test]
 fn any_policy_returns_cname_owner() {
     let engine = example_engine();
-    let response = engine.respond(&query("alias.example.com", Rtype::ANY), Transport::Udp);
+    let response = engine.respond(
+        &query("alias.example.com", Rtype::ANY),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.answers().len(), 1);
     assert_eq!(response.answers()[0].rr_type(), Rtype::CNAME);
 }
@@ -316,7 +345,11 @@ fn any_policy_returns_cname_owner() {
 #[test]
 fn any_for_missing_name_is_nxdomain() {
     let engine = example_engine();
-    let response = engine.respond(&query("missing.example.com", Rtype::ANY), Transport::Udp);
+    let response = engine.respond(
+        &query("missing.example.com", Rtype::ANY),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NXDOMAIN);
     assert_eq!(response.authority().len(), 1);
 }
@@ -328,6 +361,7 @@ fn edns_opt_is_echoed_with_capped_payload() {
     let response = engine.respond(
         &edns_query("www.example.com", Rtype::A, 4096, true),
         Transport::Udp,
+        None,
     );
     let edns = response.edns().expect("OPT in response");
     assert_eq!(edns.udp_payload_size(), 1232);
@@ -338,16 +372,18 @@ fn edns_opt_is_echoed_with_capped_payload() {
     let response = engine.respond(
         &edns_query("www.example.com", Rtype::A, 600, false),
         Transport::Udp,
+        None,
     );
     assert_eq!(response.edns().expect("OPT").udp_payload_size(), 600);
 
     let response = engine.respond(
         &edns_query("www.example.com", Rtype::A, 100, false),
         Transport::Udp,
+        None,
     );
     assert_eq!(response.edns().expect("OPT").udp_payload_size(), 512);
 
-    let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp, None);
     assert!(response.edns().is_none());
 }
 
@@ -359,7 +395,7 @@ fn unknown_edns_options_are_ignored() {
     edns.push_option(EdnsOption::new(65_001, vec![1, 2, 3]).expect("option"))
         .expect("option");
     request.set_edns(Some(edns));
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.edns().expect("OPT").options().is_empty());
 }
@@ -369,7 +405,7 @@ fn badvers_for_unsupported_edns_version() {
     let engine = example_engine();
     let mut request = query("www.example.com", Rtype::A);
     request.set_edns(Some(Edns::new(1232).with_version(1)));
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::BADVERS);
     assert!(response.answers().is_empty());
     let edns = response.edns().expect("OPT");
@@ -382,7 +418,7 @@ fn notimp_for_non_query_opcode() {
     let engine = example_engine();
     let mut request = query("www.example.com", Rtype::A);
     request.set_opcode(Opcode::UPDATE);
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOTIMP);
     assert!(!response.flags().aa());
     assert!(response.answers().is_empty());
@@ -391,14 +427,14 @@ fn notimp_for_non_query_opcode() {
 #[test]
 fn notimp_for_transfer_qtypes() {
     let engine = example_engine();
-    let response = engine.respond(&query("example.com", Rtype::AXFR), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::AXFR), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOTIMP);
 }
 
 #[test]
 fn refused_for_outside_zone() {
     let engine = example_engine();
-    let response = engine.respond(&query("other.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("other.test", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::REFUSED);
     assert!(!response.flags().aa());
     assert!(!response.flags().ra());
@@ -409,7 +445,7 @@ fn refused_for_outside_zone() {
 fn refused_for_non_serving_zone() {
     let zone = InMemoryZone::new(name("example.com")).with_state(ZoneState::Initializing);
     let engine = engine_for(zone);
-    let response = engine.respond(&query("example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::REFUSED);
 }
 
@@ -417,7 +453,7 @@ fn refused_for_non_serving_zone() {
 fn formerr_for_missing_question() {
     let engine = example_engine();
     let request = Message::new(0x0042, Flags::new().with_rd(true));
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::FORMERR);
     assert_eq!(response.id(), 0x0042);
 }
@@ -431,7 +467,7 @@ fn formerr_for_multiple_questions() {
         Rtype::TXT,
         Rclass::IN,
     ));
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::FORMERR);
     assert_eq!(response.questions().len(), 1);
 }
@@ -443,7 +479,7 @@ fn refused_for_foreign_class() {
         0x7777,
         pulse_dns::Question::new(name("www.example.com"), Rtype::A, Rclass::CH),
     );
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::REFUSED);
 }
 
@@ -452,7 +488,7 @@ fn rd_is_echoed_and_ra_is_zero() {
     let engine = example_engine();
     let mut request = query("www.example.com", Rtype::A);
     request.set_flags(request.flags().with_rd(true));
-    let response = engine.respond(&request, Transport::Udp);
+    let response = engine.respond(&request, Transport::Udp, None);
     assert!(response.flags().rd());
     assert!(!response.flags().ra());
     assert_eq!(response.answers().len(), 1);
@@ -463,7 +499,7 @@ fn truncates_to_512_without_edns() {
     let mut zone = example_zone();
     zone.insert(big_txt_rrset(30)).expect("big rrset");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp);
+    let response = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp, None);
     assert!(response.flags().tc());
     assert!(response.answers().len() < 30);
     let bytes = encode(&response);
@@ -479,6 +515,7 @@ fn truncates_to_negotiated_1232() {
     let response = engine.respond(
         &edns_query("big.example.com", Rtype::TXT, 4096, false),
         Transport::Udp,
+        None,
     );
     assert!(response.flags().tc());
     assert!(!response.answers().is_empty());
@@ -496,6 +533,7 @@ fn tcp_does_not_truncate() {
     let response = engine.respond(
         &edns_query("big.example.com", Rtype::TXT, 1232, false),
         Transport::Tcp,
+        None,
     );
     assert!(!response.flags().tc());
     assert_eq!(response.answers().len(), 30);
@@ -507,7 +545,7 @@ fn tcp_does_not_truncate() {
 #[test]
 fn responses_use_name_compression() {
     let engine = example_engine();
-    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp, None);
     let compressed = response
         .encode(&EncodeOptions::compressed())
         .expect("compressed");
@@ -522,7 +560,7 @@ fn responses_use_name_compression() {
 #[test]
 fn qname_case_is_not_preserved() {
     let engine = example_engine();
-    let response = engine.respond(&query("WWW.ExAmPle.CoM", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("WWW.ExAmPle.CoM", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 1);
     // Документированный gap (SEC-DNS-011): `Name` канонизирует регистр,
@@ -533,7 +571,11 @@ fn qname_case_is_not_preserved() {
 #[test]
 fn dname_synthesis_and_chase() {
     let engine = example_engine();
-    let response = engine.respond(&query("host.dname.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("host.dname.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
     assert_eq!(response.answers().len(), 3);
@@ -569,7 +611,7 @@ fn dname_overflow_is_yxdomain() {
     .expect("dname");
     let engine = engine_for(zone);
     let qname = format!("{label}.long.dlong.example");
-    let response = engine.respond(&query(&qname, Rtype::A), Transport::Udp);
+    let response = engine.respond(&query(&qname, Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::YXDOMAIN);
     assert!(response.flags().aa());
     assert_eq!(response.answers()[0].rr_type(), Rtype::DNAME);
@@ -579,7 +621,7 @@ fn dname_overflow_is_yxdomain() {
 fn additional_glue_for_mx_srv_and_apex_ns() {
     let engine = example_engine();
 
-    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::MX), Transport::Udp, None);
     assert!(
         response
             .additional()
@@ -594,14 +636,18 @@ fn additional_glue_for_mx_srv_and_apex_ns() {
             .any(|record| record.owner() == &name("mx.outside.test"))
     );
 
-    let response = engine.respond(&query("_sip._tcp.example.com", Rtype::SRV), Transport::Udp);
+    let response = engine.respond(
+        &query("_sip._tcp.example.com", Rtype::SRV),
+        Transport::Udp,
+        None,
+    );
     assert!(
         response.additional().iter().any(
             |record| record.owner() == &name("sip.example.com") && record.rr_type() == Rtype::A
         )
     );
 
-    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp, None);
     assert!(
         response.additional().iter().any(
             |record| record.owner() == &name("ns1.example.com") && record.rr_type() == Rtype::A
@@ -618,16 +664,20 @@ fn stats_count_outcomes() {
     zone.insert(big_txt_rrset(30)).expect("big rrset");
     let engine = engine_for(zone);
 
-    let _ = engine.respond(&query("missing.example.com", Rtype::A), Transport::Udp);
-    let _ = engine.respond(&query("www.example.com", Rtype::AAAA), Transport::Udp);
-    let _ = engine.respond(&query("outside.test", Rtype::A), Transport::Udp);
-    let _ = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp);
+    let _ = engine.respond(
+        &query("missing.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
+    let _ = engine.respond(&query("www.example.com", Rtype::AAAA), Transport::Udp, None);
+    let _ = engine.respond(&query("outside.test", Rtype::A), Transport::Udp, None);
+    let _ = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp, None);
     let mut notimp = query("www.example.com", Rtype::A);
     notimp.set_opcode(Opcode::STATUS);
-    let _ = engine.respond(&notimp, Transport::Udp);
+    let _ = engine.respond(&notimp, Transport::Udp, None);
     let mut badvers = query("www.example.com", Rtype::A);
     badvers.set_edns(Some(Edns::new(1232).with_version(2)));
-    let _ = engine.respond(&badvers, Transport::Udp);
+    let _ = engine.respond(&badvers, Transport::Udp, None);
 
     let stats = engine.stats().snapshot();
     assert_eq!(stats.queries, 6);
@@ -677,7 +727,11 @@ fn longest_suffix_zone_is_selected() {
         std::sync::Arc::new(parent),
         std::sync::Arc::new(child),
     ]);
-    let response = engine.respond(&query("www.sub.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("www.sub.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
     assert_eq!(
@@ -757,7 +811,7 @@ fn rrsig_lookup_is_filtered_by_covered_type() {
 fn multi_zone_refused_when_no_origin_matches() {
     let engine = example_engine();
     for qname in ["example.com.evil.test", "com", "."] {
-        let response = engine.respond(&query(qname, Rtype::SOA), Transport::Udp);
+        let response = engine.respond(&query(qname, Rtype::SOA), Transport::Udp, None);
         assert_eq!(response.rcode(), Rcode::REFUSED, "{qname}");
     }
 }
@@ -766,7 +820,11 @@ fn multi_zone_refused_when_no_origin_matches() {
 fn missing_soa_maps_to_servfail() {
     let zone = InMemoryZone::new(name("example.com"));
     let engine = engine_for(zone);
-    let response = engine.respond(&query("missing.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("missing.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert_eq!(engine.stats().servfail(), 1);
 }
@@ -774,7 +832,7 @@ fn missing_soa_maps_to_servfail() {
 #[test]
 fn empty_engine_refuses_everything() {
     let engine = QueryEngine::new(Vec::new());
-    let response = engine.respond(&query("example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::REFUSED);
 }
 
@@ -798,7 +856,7 @@ fn engine_is_send_and_sync() {
 }
 
 fn hinfo_response_ttl(engine: &QueryEngine, qname: &str) -> Ttl {
-    let response = engine.respond(&query(qname, Rtype::ANY), Transport::Udp);
+    let response = engine.respond(&query(qname, Rtype::ANY), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR, "{qname}");
     assert_eq!(response.answers().len(), 1, "{qname}");
     let record = &response.answers()[0];
@@ -861,7 +919,11 @@ fn any_wildcard_cname_only_for_missing_names() {
     );
 
     // Несуществующее имя — wildcard-CNAME синтезируется с owner = QNAME.
-    let response = engine.respond(&query("missing.example.com", Rtype::ANY), Transport::Udp);
+    let response = engine.respond(
+        &query("missing.example.com", Rtype::ANY),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 1);
     assert_eq!(response.answers()[0].rr_type(), Rtype::CNAME);
@@ -892,7 +954,7 @@ fn ds_nodata_at_cut_has_negative_soa() {
         query("child.example.com", Rtype::DS),
         edns_query("child.example.com", Rtype::DS, 1232, true),
     ] {
-        let response = engine.respond(&request, Transport::Udp);
+        let response = engine.respond(&request, Transport::Udp, None);
         assert_eq!(response.rcode(), Rcode::NOERROR);
         assert!(response.flags().aa());
         assert!(response.answers().is_empty());
@@ -904,7 +966,7 @@ fn ds_nodata_at_cut_has_negative_soa() {
 #[test]
 fn ds_at_cut_without_do_is_answer() {
     let engine = example_engine();
-    let response = engine.respond(&query("sub.example.com", Rtype::DS), Transport::Udp);
+    let response = engine.respond(&query("sub.example.com", Rtype::DS), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().aa());
     assert_eq!(response.answers().len(), 1);
@@ -944,7 +1006,7 @@ fn additional_overflow_does_not_set_tc() {
     zone.insert(rrset("bulk.example.com", Rtype::MX, 300, mx))
         .expect("bulk mx");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("bulk.example.com", Rtype::MX), Transport::Udp);
+    let response = engine.respond(&query("bulk.example.com", Rtype::MX), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(!response.flags().tc());
     assert_eq!(response.answers().len(), 10);
@@ -961,7 +1023,7 @@ fn answer_overflow_still_sets_tc() {
     let mut zone = example_zone();
     zone.insert(big_txt_rrset(30)).expect("big rrset");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp);
+    let response = engine.respond(&query("big.example.com", Rtype::TXT), Transport::Udp, None);
     assert!(response.flags().tc());
     assert!(response.answers().len() < 30);
     assert!(encode(&response).len() <= 512);
@@ -1011,7 +1073,7 @@ fn bailiwick_skips_targets_below_foreign_cut() {
     .expect("foreign glue");
     let engine = engine_for(zone);
 
-    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp, None);
     assert!(
         response
             .additional()
@@ -1025,7 +1087,11 @@ fn bailiwick_skips_targets_below_foreign_cut() {
             .any(|record| record.owner() == &name("ns.other.example.com"))
     );
 
-    let response = engine.respond(&query("host.other.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("host.other.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert!(!response.flags().aa());
     assert!(
         response
@@ -1040,12 +1106,12 @@ fn additional_order_is_deterministic() {
     let engine = example_engine();
     for qtype in [Rtype::MX, Rtype::NS, Rtype::SVCB, Rtype::HTTPS] {
         let request = query("example.com", qtype);
-        let first = encode(&engine.respond(&request, Transport::Udp));
-        let second = encode(&engine.respond(&request, Transport::Udp));
+        let first = encode(&engine.respond(&request, Transport::Udp, None));
+        let second = encode(&engine.respond(&request, Transport::Udp, None));
         assert_eq!(first, second, "{qtype}");
     }
 
-    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp);
+    let response = engine.respond(&query("example.com", Rtype::NS), Transport::Udp, None);
     let owners: Vec<&Name> = response
         .additional()
         .iter()
@@ -1068,7 +1134,7 @@ fn self_cname_is_servfail() {
     ))
     .expect("self cname");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("self.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("self.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert!(response.answers().is_empty());
 }
@@ -1092,7 +1158,7 @@ fn dname_cycle_is_servfail() {
     ))
     .expect("dname b");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("x.a.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("x.a.example.com", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
     assert!(response.answers().is_empty());
 }
@@ -1103,7 +1169,11 @@ fn negative_ttl_is_capped() {
     zone.insert(soa_with("example.com", 604_800, 604_800))
         .expect("soa");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("missing.example.com", Rtype::A), Transport::Udp);
+    let response = engine.respond(
+        &query("missing.example.com", Rtype::A),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NXDOMAIN);
     let soa = soa_authority(&response);
     assert_eq!(soa.ttl(), Ttl::new(NEGATIVE_TTL_CAP).expect("cap"));
@@ -1140,7 +1210,7 @@ fn any_hinfo_ttl_is_configurable() {
 fn svcb_and_https_add_target_addresses() {
     let engine = example_engine();
 
-    let response = engine.respond(&query("svc.example.com", Rtype::SVCB), Transport::Udp);
+    let response = engine.respond(&query("svc.example.com", Rtype::SVCB), Transport::Udp, None);
     assert_eq!(response.answers().len(), 1);
     assert!(
         response
@@ -1150,7 +1220,11 @@ fn svcb_and_https_add_target_addresses() {
                 && record.rr_type() == Rtype::A)
     );
 
-    let response = engine.respond(&query("https.example.com", Rtype::HTTPS), Transport::Udp);
+    let response = engine.respond(
+        &query("https.example.com", Rtype::HTTPS),
+        Transport::Udp,
+        None,
+    );
     assert_eq!(response.answers().len(), 1);
     assert!(
         response
@@ -1219,7 +1293,7 @@ fn inconsistent_port_outcomes_are_servfail() {
             origin: name("example.com"),
             outcome,
         })]);
-        let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp);
+        let response = engine.respond(&query("www.example.com", Rtype::A), Transport::Udp, None);
         assert_eq!(response.rcode(), Rcode::SERVFAIL);
         assert_eq!(engine.stats().servfail(), 1);
     }
@@ -1264,17 +1338,17 @@ fn ten_thousand_zones_are_indexed_correctly() {
     zones.push(Arc::new(nested));
 
     let engine = QueryEngine::new(zones);
-    let response = engine.respond(&query("host.z9999.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("host.z9999.test", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert_eq!(response.answers().len(), 1);
 
-    let response = engine.respond(&query("host.deep.z42.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("host.deep.z42.test", Rtype::A), Transport::Udp, None);
     assert_eq!(
         response.answers()[0].rdata(),
         &Rdata::A("192.0.2.211".parse().expect("ipv4"))
     );
 
-    let response = engine.respond(&query("host.unknown.test", Rtype::A), Transport::Udp);
+    let response = engine.respond(&query("host.unknown.test", Rtype::A), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::REFUSED);
 }
 
@@ -1315,7 +1389,7 @@ fn four_thousand_records_udp_truncates_not_servfail() {
         (Rtype::TXT, "many-txt.example.com"),
     ] {
         let engine = engine_for(many_records_zone(rr_type));
-        let response = engine.respond(&query(qname, rr_type), Transport::Udp);
+        let response = engine.respond(&query(qname, rr_type), Transport::Udp, None);
         assert_eq!(response.rcode(), Rcode::NOERROR, "{rr_type}");
         assert!(response.flags().tc(), "{rr_type}");
         assert!(encode(&response).len() <= 512, "{rr_type}");
@@ -1338,12 +1412,12 @@ fn single_rr_over_65535_is_tc_udp_and_servfail_tcp() {
     .expect("huge txt");
     let engine = engine_for(zone);
 
-    let response = engine.respond(&query("huge.example.com", Rtype::TXT), Transport::Udp);
+    let response = engine.respond(&query("huge.example.com", Rtype::TXT), Transport::Udp, None);
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(response.flags().tc());
     assert!(encode(&response).len() <= 512);
 
-    let response = engine.respond(&query("huge.example.com", Rtype::TXT), Transport::Tcp);
+    let response = engine.respond(&query("huge.example.com", Rtype::TXT), Transport::Tcp, None);
     assert_eq!(response.rcode(), Rcode::SERVFAIL);
 }
 
@@ -1360,7 +1434,11 @@ fn tcp_borderline_below_65535_is_not_truncated() {
     ))
     .expect("borderline txt");
     let engine = engine_for(zone);
-    let response = engine.respond(&query("borderline.example.com", Rtype::TXT), Transport::Tcp);
+    let response = engine.respond(
+        &query("borderline.example.com", Rtype::TXT),
+        Transport::Tcp,
+        None,
+    );
     assert_eq!(response.rcode(), Rcode::NOERROR);
     assert!(!response.flags().tc());
     let bytes = encode(&response);
@@ -1384,7 +1462,7 @@ fn txt_response(payload: usize, edns_payload: Option<u16>) -> Message {
         || query("txt.example.com", Rtype::TXT),
         |payload| edns_query("txt.example.com", Rtype::TXT, payload, false),
     );
-    engine.respond(&request, Transport::Udp)
+    engine.respond(&request, Transport::Udp, None)
 }
 
 #[test]

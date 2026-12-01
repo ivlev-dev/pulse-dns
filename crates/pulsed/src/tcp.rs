@@ -245,20 +245,45 @@ async fn serve(
             return outcome.map_err(io::Error::other)?;
         }
 
-        let engine = admin.engine();
         let mut response_buffer = responses.acquire();
         let buffer = response_buffer.prepare(pulse_dns::MAX_MESSAGE_LEN + 2);
         let Some(body) = buffer.get_mut(2..2 + pulse_dns::MAX_MESSAGE_LEN) else {
             continue;
         };
-        let Some(len) = dns::respond_into(
-            request_buffer.as_slice(),
-            Transport::Tcp,
-            &engine,
-            stats,
-            body,
-        ) else {
-            continue;
+        let forwarded = if admin.has_forward_zones() {
+            let admin = Arc::clone(admin);
+            let request = request_buffer.as_slice().to_vec();
+            let source = peer.ip();
+            tokio::task::spawn_blocking(move || {
+                admin.handle_forward(&request, Transport::Tcp, Some(source))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let len = if let Some(response) = forwarded {
+            if response.len() > body.len() {
+                continue;
+            }
+            body[..response.len()].copy_from_slice(&response);
+            stats.tcp_query();
+            stats.response();
+            response.len()
+        } else {
+            let engine = admin.engine();
+            let Some(len) = dns::respond_into(
+                request_buffer.as_slice(),
+                Transport::Tcp,
+                Some(peer.ip()),
+                &engine,
+                stats,
+                body,
+            ) else {
+                continue;
+            };
+            len
         };
         let Ok(length_prefix) = u16::try_from(len) else {
             continue;

@@ -275,7 +275,7 @@ impl ZoneEntry {
 }
 
 /// Per-zone metadata-блок (`PAGE_TYPE_ZONE_META`, §12.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneMetaBlock {
     /// Флаги (`ZONE_META_FLAG_*`).
     pub flags: u16,
@@ -293,6 +293,8 @@ pub struct ZoneMetaBlock {
     pub soa_minimum: u32,
     /// Txn создания блока (для диагностики).
     pub txn: u64,
+    /// Forward-upstream записи (opaque строки адресов/URL).
+    pub forward_upstreams: Vec<String>,
 }
 
 impl Default for ZoneMetaBlock {
@@ -306,6 +308,7 @@ impl Default for ZoneMetaBlock {
             soa_expire: 604_800,
             soa_minimum: 300,
             txn: 0,
+            forward_upstreams: Vec::new(),
         }
     }
 }
@@ -320,7 +323,21 @@ impl ZoneMetaBlock {
         if self.flags & ZONE_META_FLAG_RESERVED != 0
             || self.denial > 1
             || self.default_ttl > MAX_TTL
+            || self.forward_upstreams.len() > usize::from(MAX_FORWARD_UPSTREAMS)
         {
+            return Err(corrupt(CorruptDetail::ZoneMetaField));
+        }
+        let mut total = 0usize;
+        for upstream in &self.forward_upstreams {
+            total = total
+                .checked_add(2)
+                .and_then(|value| value.checked_add(upstream.len()))
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+            if total > usize::try_from(MAX_FORWARD_BLOB).unwrap_or(usize::MAX) {
+                return Err(corrupt(CorruptDetail::ZoneMetaField));
+            }
+        }
+        if total > usize::try_from(MAX_FORWARD_BLOB).unwrap_or(usize::MAX) {
             return Err(corrupt(CorruptDetail::ZoneMetaField));
         }
         Ok(())
@@ -336,6 +353,21 @@ impl ZoneMetaBlock {
         self.validate()?;
         let len =
             usize::try_from(page_size).map_err(|_| corrupt(CorruptDetail::ZoneMetaTooLarge))?;
+        // Сериализуем upstream-записи в opaque blob: u16 (big-endian) len + bytes.
+        let mut blob = Vec::new();
+        for upstream in &self.forward_upstreams {
+            let bytes = upstream.as_bytes();
+            let record_len =
+                u16::try_from(bytes.len()).map_err(|_| corrupt(CorruptDetail::ZoneMetaTooLarge))?;
+            blob.extend_from_slice(&record_len.to_be_bytes());
+            blob.extend_from_slice(bytes);
+        }
+        if blob.len() > usize::try_from(MAX_FORWARD_BLOB).unwrap_or(usize::MAX) {
+            return Err(corrupt(CorruptDetail::ZoneMetaTooLarge));
+        }
+        if usize::try_from(ZONE_META_HEADER_SIZE).unwrap_or(0) + blob.len() > len {
+            return Err(corrupt(CorruptDetail::ZoneMetaTooLarge));
+        }
         let mut page = vec![0_u8; len];
         let ctx = EncodeContext {
             page_no,
@@ -352,11 +384,26 @@ impl ZoneMetaBlock {
         wire::write_u32(&mut page, 52, self.soa_retry);
         wire::write_u32(&mut page, 56, self.soa_expire);
         wire::write_u32(&mut page, 60, self.soa_minimum);
-        wire::write_u16(&mut page, 64, 0);
-        wire::write_u16(&mut page, 66, 0);
+        wire::write_u16(
+            &mut page,
+            64,
+            u16::try_from(self.forward_upstreams.len()).unwrap_or(0),
+        );
+        wire::write_u16(&mut page, 66, u16::try_from(blob.len()).unwrap_or(0));
         wire::write_u8(&mut page, 68, 0);
+        // reserved1 (3 bytes) остаются нулевыми.
         wire::write_u32(&mut page, 72, 0);
         wire::write_u32(&mut page, 76, 0);
+        if !blob.is_empty() {
+            let start = usize::try_from(ZONE_META_HEADER_SIZE)
+                .map_err(|_| corrupt(CorruptDetail::ZoneMetaField))?;
+            let end = start
+                .checked_add(blob.len())
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+            page.get_mut(start..end)
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?
+                .copy_from_slice(&blob);
+        }
         node::finish_page(&mut page, len)?;
         Ok(page)
     }
@@ -393,16 +440,65 @@ impl ZoneMetaBlock {
         let upstream_count = read_u16(64)?;
         let upstream_bytes = read_u16(66)?;
         let upstream_layout = read_u8(68)?;
+        let reserved1 = read_u8(69)?;
+        let reserved2 = read_u8(70)?;
+        let reserved3 = read_u8(71)?;
         let upstream_ref = read_u32(72)?;
         let upstream_total = read_u32(76)?;
         if reserved0 != 0
             || upstream_count > MAX_FORWARD_UPSTREAMS
             || u32::from(upstream_bytes) > MAX_FORWARD_BLOB
             || upstream_layout > 1
+            || reserved1 != 0
+            || reserved2 != 0
+            || reserved3 != 0
             || upstream_ref != 0
             || upstream_total != 0
             || usize::try_from(ZONE_META_HEADER_SIZE).map_or(true, |min| page.len() < min)
         {
+            return Err(corrupt(CorruptDetail::ZoneMetaField));
+        }
+        let blob_start = usize::try_from(ZONE_META_HEADER_SIZE)
+            .map_err(|_| corrupt(CorruptDetail::ZoneMetaField))?;
+        let blob_end = blob_start
+            .checked_add(usize::from(upstream_bytes))
+            .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+        if page.len() < blob_end {
+            return Err(corrupt(CorruptDetail::Truncated));
+        }
+        let blob = page
+            .get(blob_start..blob_end)
+            .ok_or_else(|| corrupt(CorruptDetail::Truncated))?;
+        let mut forward_upstreams = Vec::with_capacity(usize::from(upstream_count));
+        let mut pos = 0usize;
+        for _ in 0..upstream_count {
+            let header = blob
+                .get(
+                    pos..pos
+                        .checked_add(2)
+                        .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?,
+                )
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+            let record_len = usize::from(u16::from_be_bytes(
+                header
+                    .try_into()
+                    .map_err(|_| corrupt(CorruptDetail::ZoneMetaField))?,
+            ));
+            pos = pos
+                .checked_add(2)
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+            let end = pos
+                .checked_add(record_len)
+                .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?;
+            let text = std::str::from_utf8(
+                blob.get(pos..end)
+                    .ok_or_else(|| corrupt(CorruptDetail::ZoneMetaField))?,
+            )
+            .map_err(|_| corrupt(CorruptDetail::ZoneMetaField))?;
+            forward_upstreams.push(text.to_owned());
+            pos = end;
+        }
+        if pos != blob.len() {
             return Err(corrupt(CorruptDetail::ZoneMetaField));
         }
         let block = Self {
@@ -414,9 +510,31 @@ impl ZoneMetaBlock {
             soa_expire,
             soa_minimum,
             txn: header.txn,
+            forward_upstreams,
         };
         block.validate()?;
         Ok(block)
+    }
+
+    /// Итератор по forward-upstream записям.
+    pub fn forward_upstreams(&self) -> std::slice::Iter<'_, String> {
+        self.forward_upstreams.iter()
+    }
+
+    /// Синоним [`Self::forward_upstreams`].
+    pub fn upstreams(&self) -> std::slice::Iter<'_, String> {
+        self.forward_upstreams.iter()
+    }
+
+    /// Синоним [`Self::forward_upstreams`].
+    pub fn iter_forward_upstreams(&self) -> std::slice::Iter<'_, String> {
+        self.forward_upstreams.iter()
+    }
+
+    /// Срез forward-upstream записей.
+    #[must_use]
+    pub fn forward_upstreams_slice(&self) -> &[String] {
+        &self.forward_upstreams
     }
 }
 
@@ -458,5 +576,27 @@ mod tests {
         let page = block.encode(40, 4096, 3).unwrap();
         let decoded = ZoneMetaBlock::decode(&page, 40, 3, 4096).unwrap();
         assert_eq!(decoded, block);
+    }
+
+    #[test]
+    fn zone_meta_block_roundtrips_forward_upstreams() {
+        let block = ZoneMetaBlock {
+            txn: 3,
+            forward_upstreams: vec![
+                "127.0.0.1:53".to_owned(),
+                "https://resolver.example/dns-query".to_owned(),
+            ],
+            ..ZoneMetaBlock::default()
+        };
+        let page = block.encode(41, 4096, 3).unwrap();
+        let decoded = ZoneMetaBlock::decode(&page, 41, 3, 4096).unwrap();
+        assert_eq!(decoded, block);
+        assert_eq!(
+            decoded.forward_upstreams_slice(),
+            [
+                "127.0.0.1:53".to_owned(),
+                "https://resolver.example/dns-query".to_owned()
+            ]
+        );
     }
 }

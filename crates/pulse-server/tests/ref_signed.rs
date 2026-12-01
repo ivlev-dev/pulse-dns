@@ -214,6 +214,7 @@ impl Fixture {
         let fast = self.engine.respond_ref_into(
             &parsed,
             Transport::Udp,
+            None,
             &mut self.fast,
             &mut self.fast_scratch,
         );
@@ -222,13 +223,14 @@ impl Fixture {
             .respond_into(
                 request,
                 Transport::Udp,
+                None,
                 &mut self.legacy,
                 &mut self.legacy_scratch,
             )
             .unwrap_or_else(|error| panic!("{label}: streaming path failed: {error}"));
         let owned = self
             .engine
-            .respond(request, Transport::Udp)
+            .respond(request, Transport::Udp, None)
             .encode(&EncodeOptions::compressed())
             .unwrap_or_else(|error| panic!("{label}: owned path failed: {error}"));
         assert_eq!(
@@ -652,7 +654,7 @@ proptest::proptest! {
         let parsed = MessageRef::decode_simple_edns(&wire).expect("simple query");
         let fast = fixture.engine.respond_ref_into(
             &parsed,
-            Transport::Udp,
+            Transport::Udp, None,
             &mut fixture.fast,
             &mut fixture.fast_scratch,
         );
@@ -661,7 +663,7 @@ proptest::proptest! {
                 .engine
                 .respond_into(
                     &request,
-                    Transport::Udp,
+                    Transport::Udp, None,
                     &mut fixture.legacy,
                     &mut fixture.legacy_scratch,
                 )

@@ -936,3 +936,40 @@ fn max_zones_geometry_guard() {
         assert!(!path.exists(), "файл не должен создаваться при отказе");
     }
 }
+
+#[test]
+fn catalog_extra_roundtrips_large_lists_and_fsck() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("extra.v2");
+    let store = ParallelStore::create(&path, config()).unwrap();
+    let apex = NameRle::from_ascii("extra.example").unwrap();
+    let mut zones = ParallelZones::open(&store).unwrap();
+    zones
+        .create_zone(&apex, ZoneCreateMeta { soa_serial: 1 })
+        .unwrap();
+    let allow_query = (0..40)
+        .map(|index| format!("192.0.{index}.0/24"))
+        .collect::<Vec<_>>();
+    let forward_upstreams = (0..16)
+        .map(|index| format!("https://resolver{index}.example/{}", "a".repeat(40)))
+        .collect::<Vec<_>>();
+    assert!(
+        zones
+            .set_zone_extra(&apex, allow_query.clone(), forward_upstreams.clone())
+            .unwrap()
+    );
+    let extra = zones.zone_extra(&apex);
+    assert_eq!(extra.allow_query, allow_query);
+    assert_eq!(extra.forward_upstreams, forward_upstreams);
+    assert!(store.fsck_lite().unwrap().ok);
+    drop(zones);
+    drop(store);
+
+    let reopened = ParallelStore::open(&path, OpenConfigV2::default()).unwrap();
+    let zones = ParallelZones::open(&reopened).unwrap();
+    let extra = zones.zone_extra(&apex);
+    assert_eq!(extra.allow_query, allow_query);
+    assert_eq!(extra.forward_upstreams, forward_upstreams);
+    assert_eq!(zones.zones()[0].allow_query, allow_query);
+    assert!(reopened.fsck_lite().unwrap().ok);
+}

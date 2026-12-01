@@ -130,7 +130,7 @@ fn query(engine: &QueryEngine, qname: &str, qtype: Rtype, dnssec_ok: bool) -> Me
     if dnssec_ok {
         message.set_edns(Some(Edns::new(1232).with_dnssec_ok(true)));
     }
-    engine.respond(&message, Transport::Udp)
+    engine.respond(&message, Transport::Udp, None)
 }
 
 fn rrset_from(records: &[Record], owner: &Name, rr_type: Rtype) -> Option<Rrset> {

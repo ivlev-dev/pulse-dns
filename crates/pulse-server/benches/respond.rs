@@ -158,14 +158,14 @@ fn main() {
     ] {
         bench(&format!("{label} | legacy Vec"), iterations, || {
             engine
-                .respond(&request, Transport::Udp)
+                .respond(&request, Transport::Udp, None)
                 .encode(&EncodeOptions::compressed())
                 .expect("legacy")
                 .len()
         });
         bench(&format!("{label} | respond_into"), iterations, || {
             engine
-                .respond_into(&request, Transport::Udp, &mut out, &mut scratch)
+                .respond_into(&request, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("streaming")
         });
     }
@@ -187,12 +187,12 @@ fn main() {
         let parsed = MessageRef::decode_simple_edns(&bytes).expect("simple query");
         bench(&format!("{label} | respond_into"), iterations, || {
             engine
-                .respond_into(&request, Transport::Udp, &mut out, &mut scratch)
+                .respond_into(&request, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("streaming")
         });
         bench(&format!("{label} | zero-copy"), iterations, || {
             engine
-                .respond_ref_into(&parsed, Transport::Udp, &mut out, &mut scratch)
+                .respond_ref_into(&parsed, Transport::Udp, None, &mut out, &mut scratch)
                 .expect("zero-copy")
         });
     }
@@ -201,14 +201,14 @@ fn main() {
     let tcp_request = query("big.example.com", Rtype::TXT, None);
     bench("TXT big (TCP) | legacy Vec", iterations, || {
         engine
-            .respond(&tcp_request, Transport::Tcp)
+            .respond(&tcp_request, Transport::Tcp, None)
             .encode(&EncodeOptions::compressed())
             .expect("legacy")
             .len()
     });
     bench("TXT big (TCP) | respond_into", iterations, || {
         engine
-            .respond_into(&tcp_request, Transport::Tcp, &mut out, &mut scratch)
+            .respond_into(&tcp_request, Transport::Tcp, None, &mut out, &mut scratch)
             .expect("streaming")
     });
 }

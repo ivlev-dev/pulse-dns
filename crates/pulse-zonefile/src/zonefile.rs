@@ -1089,7 +1089,7 @@ impl ZoneWriter<'_> {
         }
         self.next_zone_seq = seq.saturating_add(1);
         let meta_page = self.pages_mut()?.alloc_page()?;
-        let mut block = *meta;
+        let mut block = meta.clone();
         block.txn = txn;
         let image = block.encode(meta_page, self.file.superblock.page_size, txn)?;
         self.pages_mut()?.write_page(meta_page, &image)?;
@@ -1120,7 +1120,7 @@ impl ZoneWriter<'_> {
         }
         let txn = self.txn()?;
         let new_page = self.pages_mut()?.alloc_page()?;
-        let mut block = *meta;
+        let mut block = meta.clone();
         block.txn = txn;
         let image = block.encode(new_page, self.file.superblock.page_size, txn)?;
         self.pages_mut()?.write_page(new_page, &image)?;
@@ -1888,7 +1888,7 @@ mod tests {
                 &apex,
                 &ZoneMetaBlock {
                     default_ttl: 900,
-                    ..meta
+                    ..meta.clone()
                 },
             )
             .unwrap();

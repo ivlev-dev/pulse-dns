@@ -70,8 +70,25 @@ impl UdpService {
                 stats.response();
                 return Reply::Send(response.len());
             }
+            if let Some(response) = admin.handle_forward(request, Transport::Udp, Some(peer.ip())) {
+                if response.len() > out.len() {
+                    stats.drop_response();
+                    return Reply::Drop;
+                }
+                out[..response.len()].copy_from_slice(&response);
+                stats.udp_query();
+                stats.response();
+                return Reply::Send(response.len());
+            }
             let engine = admin.engine();
-            let Some(len) = dns::respond_into(request, Transport::Udp, &engine, &stats, out) else {
+            let Some(len) = dns::respond_into(
+                request,
+                Transport::Udp,
+                Some(peer.ip()),
+                &engine,
+                &stats,
+                out,
+            ) else {
                 return Reply::Drop;
             };
             Reply::Send(len)

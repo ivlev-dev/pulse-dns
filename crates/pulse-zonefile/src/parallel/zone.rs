@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::consts::{INLINE_VALUE_MAX, MAX_OVERFLOW_PAGES, PAGE_TYPE_OVERFLOW};
 use crate::errors::{CorruptDetail, CorruptKind, ZoneFileError};
-use crate::key::{CLASS_IN, Key, NameRle, T_NODE, T_ZONE_ENTRY};
+use crate::key::{CLASS_IN, Key, NameRle, T_NODE, T_ZONE_ENTRY, T_ZONE_EXTRA};
 use crate::node::{
     DecodedBranch, DecodedLeaf, DecodedValue, ItemValue, LeafItem, LeafValue, RR_FLAG_APEX,
     RR_FLAG_CHILDREN_MAY_EXIST, RR_FLAG_EMPTY_NON_TERMINAL, RR_FLAG_WILDCARD, ValueKind,
@@ -129,6 +129,19 @@ pub struct ZoneInfo {
     pub tree_level: u16,
     /// Пользовательские метаданные из каталога.
     pub meta: ZoneMetaV2,
+    /// ACL запросов зоны.
+    pub allow_query: Vec<String>,
+    /// Upstream-адреса forward-зоны.
+    pub forward_upstreams: Vec<String>,
+}
+
+/// Дополнительные настройки зоны в каталоге.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZoneExtraValue {
+    /// ACL запросов зоны (CIDR).
+    pub allow_query: Vec<String>,
+    /// Upstream-адреса forward-зоны.
+    pub forward_upstreams: Vec<String>,
 }
 
 /// Итог коммита зоны.
@@ -303,6 +316,85 @@ impl CatalogValue {
     }
 }
 
+const EXTRA_CHUNK_BYTES: usize = 480;
+const EXTRA_CHUNK_FORWARD: u16 = 0x8000;
+const EXTRA_CHUNK_INDEX_MASK: u16 = 0x7FFF;
+
+fn encode_extra_payload(values: &[String]) -> Result<ItemValue, ParallelError> {
+    let mut payload = Vec::new();
+    let mut rdlen = 0_u16;
+    let count = u16::try_from(values.len()).map_err(|_| ParallelError::InvalidArgument {
+        field: "zone_extra",
+    })?;
+    for value in values {
+        let len = u16::try_from(value.len()).map_err(|_| ParallelError::InvalidArgument {
+            field: "zone_extra",
+        })?;
+        payload.extend_from_slice(&len.to_be_bytes());
+        payload.extend_from_slice(value.as_bytes());
+        rdlen = rdlen
+            .checked_add(len)
+            .ok_or(ParallelError::InvalidArgument {
+                field: "zone_extra",
+            })?;
+    }
+    let leaf =
+        LeafValue::new(ValueKind::Inline, 0, 0, count, rdlen).map_err(ParallelError::Tree)?;
+    ItemValue::inline(leaf, payload).map_err(ParallelError::Tree)
+}
+
+fn decode_extra_payload(value: &ItemValue) -> Option<Vec<String>> {
+    let leaf = value.leaf_value()?;
+    if leaf.kind != ValueKind::Inline {
+        return None;
+    }
+    let payload = value.payload();
+    let mut values = Vec::with_capacity(usize::from(leaf.rr_count));
+    let mut offset = 0_usize;
+    for _ in 0..leaf.rr_count {
+        let length = usize::from(u16::from_be_bytes(
+            payload
+                .get(offset..offset.checked_add(2)?)?
+                .try_into()
+                .ok()?,
+        ));
+        offset = offset.checked_add(2)?;
+        let text = std::str::from_utf8(payload.get(offset..offset.checked_add(length)?)?).ok()?;
+        values.push(text.to_owned());
+        offset = offset.checked_add(length)?;
+    }
+    (offset == payload.len()).then_some(values)
+}
+
+fn extra_chunks(values: &[String], forward: bool) -> Vec<(u16, Vec<String>)> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut used = 0_usize;
+    let mut index = 0_u16;
+    for value in values {
+        let cost = value.len().saturating_add(2);
+        if !current.is_empty() && used.saturating_add(cost) > EXTRA_CHUNK_BYTES {
+            chunks.push((extra_subtype(index, forward), std::mem::take(&mut current)));
+            used = 0;
+            index = index.saturating_add(1);
+        }
+        used = used.saturating_add(cost);
+        current.push(value.clone());
+    }
+    if !current.is_empty() {
+        chunks.push((extra_subtype(index, forward), current));
+    }
+    chunks
+}
+
+fn extra_subtype(index: u16, forward: bool) -> u16 {
+    if forward {
+        index | EXTRA_CHUNK_FORWARD
+    } else {
+        index & EXTRA_CHUNK_INDEX_MASK
+    }
+}
+
 fn tree_error(io: &ReaderIo<'_>, error: ZoneFileError) -> ParallelError {
     io.take_error().unwrap_or(ParallelError::Tree(error))
 }
@@ -320,6 +412,8 @@ pub struct ParallelZones<'a> {
     next_seq: u32,
     entries: HashMap<NameRle, CatalogValue>,
     origins: HashMap<u32, NameRle>,
+    extra: HashMap<NameRle, ZoneExtraValue>,
+    extra_chunks: HashMap<NameRle, (u16, u16)>,
 }
 
 impl<'a> ParallelZones<'a> {
@@ -346,6 +440,8 @@ impl<'a> ParallelZones<'a> {
             next_seq: 1,
             entries: HashMap::new(),
             origins: HashMap::new(),
+            extra: HashMap::new(),
+            extra_chunks: HashMap::new(),
         };
         // `next_seq` восстанавливается и по головам (включая tombstone), иначе
         // после удаления всех зон каталог пуст и свободные слоты терялись бы.
@@ -371,7 +467,23 @@ impl<'a> ParallelZones<'a> {
             return Ok(zones);
         }
         while let Some(item) = cursor.item().map_err(|error| tree_error(&io, error))? {
-            if let ItemValue::ZoneEntry(raw) = item.value {
+            if item.key.rr_type() == T_ZONE_EXTRA {
+                let origin = item.key.owner().map_err(|error| tree_error(&io, error))?;
+                let extra = zones.extra.entry(origin).or_default();
+                let list = decode_extra_payload(&item.value).ok_or(ParallelError::Corrupt {
+                    kind: crate::parallel::error::V2CorruptKind::RootEntry,
+                    page: None,
+                })?;
+                let index = item.key.subtype() & EXTRA_CHUNK_INDEX_MASK;
+                let counts = zones.extra_chunks.entry(origin).or_default();
+                if item.key.subtype() & EXTRA_CHUNK_FORWARD == 0 {
+                    extra.allow_query.extend(list);
+                    counts.0 = counts.0.max(index.saturating_add(1));
+                } else {
+                    extra.forward_upstreams.extend(list);
+                    counts.1 = counts.1.max(index.saturating_add(1));
+                }
+            } else if let ItemValue::ZoneEntry(raw) = item.value {
                 let origin = item.key.owner().map_err(|error| tree_error(&io, error))?;
                 let value = CatalogValue::decode(&raw, &origin).ok_or(ParallelError::Corrupt {
                     kind: crate::parallel::error::V2CorruptKind::RootEntry,
@@ -509,6 +621,68 @@ impl<'a> ParallelZones<'a> {
         Ok(true)
     }
 
+    /// Дополнительные настройки зоны.
+    #[must_use]
+    pub fn zone_extra(&self, origin: &NameRle) -> ZoneExtraValue {
+        self.extra.get(origin).cloned().unwrap_or_default()
+    }
+
+    /// Заменяет ACL и forward-upstreams зоны (один коммит каталога).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` — зоны нет/значение слишком велико;
+    /// `Io`/`Corrupt`/`MapFull` — коммит каталога.
+    pub fn set_zone_extra(
+        &mut self,
+        origin: &NameRle,
+        allow_query: Vec<String>,
+        forward_upstreams: Vec<String>,
+    ) -> Result<bool, ParallelError> {
+        let _lease = self.store.catalog_lease_guard()?;
+        self.reload_locked()?;
+        if !self.entries.contains_key(origin) {
+            return Err(ParallelError::InvalidArgument { field: "origin" });
+        }
+        let old = self.extra.get(origin).cloned().unwrap_or_default();
+        if old.allow_query == allow_query && old.forward_upstreams == forward_upstreams {
+            return Ok(false);
+        }
+        let old_counts = self.extra_chunks.get(origin).copied().unwrap_or((0, 0));
+        let acl_chunks = extra_chunks(&allow_query, false);
+        let forward_chunks = extra_chunks(&forward_upstreams, true);
+        let mut edits = Vec::new();
+        for index in 0..old_counts.0 {
+            edits.push(CatalogEdit::RemoveExtra(
+                origin,
+                extra_subtype(index, false),
+            ));
+        }
+        for index in 0..old_counts.1 {
+            edits.push(CatalogEdit::RemoveExtra(origin, extra_subtype(index, true)));
+        }
+        for (subtype, values) in &acl_chunks {
+            edits.push(CatalogEdit::UpsertExtra(origin, *subtype, values));
+        }
+        for (subtype, values) in &forward_chunks {
+            edits.push(CatalogEdit::UpsertExtra(origin, *subtype, values));
+        }
+        self.write_catalog_edits_locked(&edits)?;
+        let value = ZoneExtraValue {
+            allow_query,
+            forward_upstreams,
+        };
+        self.extra.insert(*origin, value);
+        self.extra_chunks.insert(
+            *origin,
+            (
+                u16::try_from(acl_chunks.len()).unwrap_or(u16::MAX),
+                u16::try_from(forward_chunks.len()).unwrap_or(u16::MAX),
+            ),
+        );
+        Ok(true)
+    }
+
     /// Живые зоны (голова есть, не tombstone).
     #[must_use]
     pub fn zones(&self) -> Vec<ZoneInfo> {
@@ -530,6 +704,14 @@ impl<'a> ParallelZones<'a> {
                 root_page: head.root_page,
                 tree_level: head.tree_level,
                 meta: value.meta,
+                allow_query: self
+                    .extra
+                    .get(origin)
+                    .map_or_else(Vec::new, |extra| extra.allow_query.clone()),
+                forward_upstreams: self
+                    .extra
+                    .get(origin)
+                    .map_or_else(Vec::new, |extra| extra.forward_upstreams.clone()),
             });
         }
         zones
@@ -741,8 +923,21 @@ impl<'a> ParallelZones<'a> {
         let mut removed = Vec::new();
         for (origin, zone) in candidates {
             if self.write_catalog_edit_locked(CatalogEdit::Remove(&origin))? {
+                let counts = self.extra_chunks.get(&origin).copied().unwrap_or((0, 0));
+                for index in 0..counts.0 {
+                    let _ =
+                        self.write_catalog_edit_locked(CatalogEdit::RemoveExtra(&origin, index));
+                }
+                for index in 0..counts.1 {
+                    let _ = self.write_catalog_edit_locked(CatalogEdit::RemoveExtra(
+                        &origin,
+                        extra_subtype(index, true),
+                    ));
+                }
                 self.entries.remove(&origin);
                 self.origins.remove(&zone);
+                self.extra.remove(&origin);
+                self.extra_chunks.remove(&origin);
                 // Слот durable-tombstone'а снова доступен любому процессу.
                 let _ = self.store.push_free_zone_seq(zone);
                 removed.push(origin);
@@ -823,6 +1018,14 @@ impl<'a> ParallelZones<'a> {
     /// Публикует правку каталога; вызывающий держит lease каталога и
     /// перечитал снимок под ним.
     fn write_catalog_edit_locked(&mut self, edit: CatalogEdit<'_>) -> Result<bool, ParallelError> {
+        self.write_catalog_edits_locked(&[edit])
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn write_catalog_edits_locked(
+        &mut self,
+        edits: &[CatalogEdit<'_>],
+    ) -> Result<bool, ParallelError> {
         // Правка каталога короткоживущая: локальный батч `WriteIo::new`
         // (64 страницы) терялся бы на каждом коммите каталога, раздувая файл
         // на ~64 страницы на зону. Каталог резервирует страницы точно.
@@ -832,30 +1035,67 @@ impl<'a> ParallelZones<'a> {
         io.set_version(txn);
         let old_root = self.tree.root();
         let old_level = self.tree.level();
-        let changed = match edit {
-            CatalogEdit::Upsert(origin, value) => {
-                let key = Key::new(origin, T_ZONE_ENTRY, 0, 0)?;
-                let raw = value.encode();
-                let item = LeafItem::new(key, ItemValue::zone_entry(&raw)?);
-                match self.tree.insert_or_replace(&mut io, txn, &item) {
-                    Ok(_) => true,
-                    Err(error) => {
-                        self.tree = BTree::new(old_root, old_level)?;
-                        return Err(writer_error(&io, error));
+        let mut changed = false;
+        let mut entries_delta = 0_i32;
+        for edit in edits {
+            match edit {
+                CatalogEdit::Upsert(origin, value) => {
+                    let key = Key::new(origin, T_ZONE_ENTRY, 0, 0)?;
+                    let raw = value.encode();
+                    let item = LeafItem::new(key, ItemValue::zone_entry(&raw)?);
+                    match self.tree.insert_or_replace(&mut io, txn, &item) {
+                        Ok(_) => {
+                            changed = true;
+                            entries_delta = entries_delta.saturating_add(1);
+                        }
+                        Err(error) => {
+                            self.tree = BTree::new(old_root, old_level)?;
+                            return Err(writer_error(&io, error));
+                        }
+                    }
+                }
+                CatalogEdit::Remove(origin) => {
+                    let key = Key::new(origin, T_ZONE_ENTRY, 0, 0)?;
+                    match self.tree.delete(&mut io, txn, &key) {
+                        Ok(value) => {
+                            if value.is_some() {
+                                changed = true;
+                                entries_delta = entries_delta.saturating_sub(1);
+                            }
+                        }
+                        Err(error) => {
+                            self.tree = BTree::new(old_root, old_level)?;
+                            return Err(writer_error(&io, error));
+                        }
+                    }
+                }
+                CatalogEdit::UpsertExtra(origin, subtype, values) => {
+                    let key = Key::new(origin, T_ZONE_EXTRA, 0, *subtype)?;
+                    let item = LeafItem::new(key, encode_extra_payload(values)?);
+                    match self.tree.insert_or_replace(&mut io, txn, &item) {
+                        Ok(_) => changed = true,
+                        Err(error) => {
+                            self.tree = BTree::new(old_root, old_level)?;
+                            return Err(writer_error(&io, error));
+                        }
+                    }
+                }
+                CatalogEdit::RemoveExtra(origin, subtype) => {
+                    let key = Key::new(origin, T_ZONE_EXTRA, 0, *subtype)?;
+                    match self.tree.delete(&mut io, txn, &key) {
+                        Ok(value) => {
+                            if value.is_some() {
+                                changed = true;
+                            }
+                        }
+                        Err(error) => {
+                            self.tree = BTree::new(old_root, old_level)?;
+                            return Err(writer_error(&io, error));
+                        }
                     }
                 }
             }
-            CatalogEdit::Remove(origin) => {
-                let key = Key::new(origin, T_ZONE_ENTRY, 0, 0)?;
-                match self.tree.delete(&mut io, txn, &key) {
-                    Ok(value) => value.is_some(),
-                    Err(error) => {
-                        self.tree = BTree::new(old_root, old_level)?;
-                        return Err(writer_error(&io, error));
-                    }
-                }
-            }
-        };
+        }
         if !changed {
             io.clear();
             return Ok(false);
@@ -869,9 +1109,10 @@ impl<'a> ParallelZones<'a> {
             }
         }
         let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
-        let rrset_count = match edit {
-            CatalogEdit::Upsert(..) => count.saturating_add(1),
-            CatalogEdit::Remove(..) => count.saturating_sub(1),
+        let rrset_count = if entries_delta >= 0 {
+            count.saturating_add(u32::try_from(entries_delta).unwrap_or(u32::MAX))
+        } else {
+            count.saturating_sub(entries_delta.unsigned_abs())
         };
         let drops = io.take_freed();
         let entry = RootEntry {
@@ -916,6 +1157,10 @@ enum CatalogEdit<'a> {
     Upsert(&'a NameRle, CatalogValue),
     /// Удалить запись зоны.
     Remove(&'a NameRle),
+    /// Вставить/заменить chunk дополнительных настроек.
+    UpsertExtra(&'a NameRle, u16, &'a [String]),
+    /// Удалить chunk дополнительных настроек.
+    RemoveExtra(&'a NameRle, u16),
 }
 
 /// Writer одной зоны; lease удерживается на всё время жизни.

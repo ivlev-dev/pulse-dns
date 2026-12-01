@@ -466,7 +466,12 @@ impl DnscryptService {
                 {
                     return Ok(response);
                 }
-                dns::respond(query, Transport::Udp, &engine, &stats).ok_or(NoResponse)
+                if let Some(response) = admin.handle_forward(query, Transport::Udp, Some(peer.ip()))
+                {
+                    return Ok(response);
+                }
+                dns::respond(query, Transport::Udp, Some(peer.ip()), &engine, &stats)
+                    .ok_or(NoResponse)
             };
             let Ok(response) = dnscrypt.handle_udp(packet, &inner) else {
                 metrics.dnscrypt_error();
@@ -865,7 +870,10 @@ fn handle_tcp_connection(
             {
                 return Ok(response);
             }
-            dns::respond(query, Transport::Tcp, &engine, stats).ok_or(NoResponse)
+            if let Some(response) = admin.handle_forward(query, Transport::Tcp, source) {
+                return Ok(response);
+            }
+            dns::respond(query, Transport::Tcp, source, &engine, stats).ok_or(NoResponse)
         };
         let response = match dnscrypt.handle_tcp_frame(&frame, &handler) {
             Ok(response) => response,
