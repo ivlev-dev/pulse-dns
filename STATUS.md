@@ -83,6 +83,8 @@
   вместо двух; `consume` больше не делает `contains_key + get_mut`.
 - Резолвер: singleflight по `(qname,qtype,qclass,rd,cd,do,payload)` на промахе
   кеша — одновременные запросы одного имени не создают лавину upstream.
+- Denial fallback: вместо материализации всей зоны на NXDOMAIN —
+  predecessor-поиск по B+tree для NSEC/NSEC3 (без линейного скана).
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

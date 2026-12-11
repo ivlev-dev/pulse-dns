@@ -816,15 +816,18 @@ impl ZoneStore {
     }
 
     /// NSEC-записи зоны (для denial-of-existence).
+    #[cfg(test)]
     pub(crate) fn nsec_records(&self, origin: &Name) -> Result<Vec<Rrset>, String> {
         self.denial_records(origin, Rtype::NSEC)
     }
 
     /// NSEC3-записи зоны (для denial-of-existence).
+    #[cfg(test)]
     pub(crate) fn nsec3_records(&self, origin: &Name) -> Result<Vec<Rrset>, String> {
         self.denial_records(origin, Rtype::NSEC3)
     }
 
+    #[cfg(test)]
     fn denial_records(&self, origin: &Name, rr_type: Rtype) -> Result<Vec<Rrset>, String> {
         let Some(entry) = self.zone_entry(origin)? else {
             return Ok(Vec::new());
@@ -1576,11 +1579,11 @@ impl FileZoneView {
     /// Fallback без индекса: `predecessor` по B+tree и проверка NSEC.
     ///
     /// Полезен для зон, не поместившихся в лимит индекса: спуск по дереву
-    /// вместо полного скана. Ограничен числом шагов (ENT/glue без NSEC).
+    /// вместо полного скана (ENT/glue без NSEC пропускаются).
     fn nsec_cover_prev(&self, name: &Name) -> Option<Rrset> {
         let mut before = name_to_rle(name).ok()?;
         self.with_current_reader(|reader| {
-            for _ in 0..MAX_PREV_NSEC_STEPS {
+            loop {
                 let Some(previous) = reader.prev_name(Some(&before)).map_err(|e| e.to_string())?
                 else {
                     return Ok(None);
@@ -1601,13 +1604,12 @@ impl FileZoneView {
                 }
                 before = previous;
             }
-            Ok(None)
         })
         .ok()
         .flatten()
     }
 
-    /// Старый линейный поиск NSEC-покрытия (fallback без индекса).
+    #[cfg(test)]
     fn nsec_cover_linear(&self, name: &Name) -> Option<Rrset> {
         let records = self.store.nsec_records(&self.origin).ok()?;
         records.into_iter().find(|rrset| {
@@ -1622,7 +1624,7 @@ impl FileZoneView {
         })
     }
 
-    /// Старый линейный поиск NSEC3-покрытия (fallback без индекса).
+    #[cfg(test)]
     fn nsec3_cover_linear(&self, hash: &[u8]) -> Option<Rrset> {
         let records = self.store.nsec3_records(&self.origin).ok()?;
         records.into_iter().find(|rrset| {
@@ -1641,6 +1643,42 @@ impl FileZoneView {
             };
             nsec3_covers(&owner_hash, next, hash)
         })
+    }
+
+    fn nsec3_cover_prev(&self, hash: &[u8]) -> Option<Rrset> {
+        let owner = pulse_dnssec::denial::nsec3_owner_name(&self.origin, hash).ok()?;
+        let mut before = name_to_rle(&owner).ok()?;
+        self.with_current_reader(|reader| {
+            loop {
+                let Some(previous) = reader.prev_name(Some(&before)).map_err(|e| e.to_string())?
+                else {
+                    return Ok(None);
+                };
+                let Ok(previous_name) = name_from_rle(&previous) else {
+                    return Ok(None);
+                };
+                if let Some(rrset) = read_stored_rrset(reader, &previous_name, Rtype::NSEC3) {
+                    let Some(label) = rrset.owner().first_label() else {
+                        return Ok(None);
+                    };
+                    let Ok(owner_hash) = pulse_dnssec::denial::base32hex::decode(label) else {
+                        return Ok(None);
+                    };
+                    let Some(next) = rrset.rdatas().iter().find_map(|rdata| match rdata {
+                        Rdata::Nsec3(data) => Some(data.next_hashed_owner()),
+                        _ => None,
+                    }) else {
+                        return Ok(None);
+                    };
+                    if nsec3_covers(&owner_hash, next, hash) {
+                        return Ok(Some(rrset));
+                    }
+                }
+                before = previous;
+            }
+        })
+        .ok()
+        .flatten()
     }
 
     /// NSEC-владелец, покрывающий `name`, по индексу; wire копируется в `out`.
@@ -1907,9 +1945,7 @@ impl ZoneView for FileZoneView {
         match indexed {
             Ok(IndexedCover::Hit(rrset)) => Some(rrset),
             Ok(IndexedCover::Miss) => None,
-            Ok(IndexedCover::Unavailable) | Err(_) => self
-                .nsec_cover_prev(name)
-                .or_else(|| self.nsec_cover_linear(name)),
+            Ok(IndexedCover::Unavailable) | Err(_) => self.nsec_cover_prev(name),
         }
     }
 
@@ -1971,7 +2007,7 @@ impl ZoneView for FileZoneView {
         match indexed {
             Ok(IndexedCover::Hit(rrset)) => Some(rrset),
             Ok(IndexedCover::Miss) => None,
-            Ok(IndexedCover::Unavailable) | Err(_) => self.nsec3_cover_linear(hash),
+            Ok(IndexedCover::Unavailable) | Err(_) => self.nsec3_cover_prev(hash),
         }
     }
 
@@ -2386,12 +2422,8 @@ impl ServerZoneSnapshot for FileZoneSnapshot<'_, '_> {
 ///
 /// Индекс хранит только владельцев NSEC (канонические имена) либо
 /// декодированные hashed-владельцы NSEC3, без RDATA. При превышении лимита
-/// зона обслуживается линейным fallback-путём.
+/// зона обслуживается predecessor-поиском по B+tree без материализации.
 const MAX_DENIAL_INDEX_BYTES: usize = 256 * 1024 * 1024;
-
-/// Сколько имён назад идти `predecessor`-fallback'ом, прежде чем сдаться
-/// линейному скану (защита от длинных цепочек ENT без NSEC).
-const MAX_PREV_NSEC_STEPS: usize = 64;
 
 /// Кэш denial-индекса зоны: согласован с версией снапшота B+tree.
 struct DenialIndex {
