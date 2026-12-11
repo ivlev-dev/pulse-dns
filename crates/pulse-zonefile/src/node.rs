@@ -1266,13 +1266,11 @@ struct RawNode<'a> {
     page_no: u32,
     header: NodeHeader,
     interval: usize,
-    slots: [u16; MAX_ITEMS_PER_PAGE],
-    restarts: [u16; MAX_RESTARTS_PER_PAGE],
-    name_lens: [u8; MAX_ITEMS_PER_PAGE],
-    zone_entry: [u64; MAX_ZONE_BITS],
+    slots: Vec<u16>,
+    restarts: Vec<u16>,
+    name_lens: Vec<u8>,
+    zone_entry: Vec<u64>,
 }
-
-const MAX_ZONE_BITS: usize = MAX_ITEMS_PER_PAGE / 64;
 
 const MAX_ITEMS_PER_PAGE: usize = 1024;
 const MAX_RESTARTS_PER_PAGE: usize = MAX_ITEMS_PER_PAGE;
@@ -1377,17 +1375,17 @@ impl<'a> RawNode<'a> {
                     items_start,
                 },
                 interval,
-                slots: [0; MAX_ITEMS_PER_PAGE],
-                restarts: [0; MAX_RESTARTS_PER_PAGE],
-                name_lens: [0; MAX_ITEMS_PER_PAGE],
-                zone_entry: [0; MAX_ZONE_BITS],
+                slots: Vec::new(),
+                restarts: Vec::new(),
+                name_lens: Vec::new(),
+                zone_entry: Vec::new(),
             });
         }
 
         let restart_base = NODE_HEADER_BYTES;
         let slot_base = restart_base + 2 * n_restarts_usize;
-        let mut slots = [0_u16; MAX_ITEMS_PER_PAGE];
-        let mut restarts = [0_u16; MAX_RESTARTS_PER_PAGE];
+        let mut slots = Vec::with_capacity(n_items_usize);
+        let mut restarts = Vec::with_capacity(n_restarts_usize);
         let mut previous = None;
         for index in 0..n_restarts_usize {
             let value = get_u16(data, restart_base + 2 * index, page_no)?;
@@ -1409,9 +1407,7 @@ impl<'a> RawNode<'a> {
                 ));
             }
             previous = Some(value);
-            if let Some(slot) = restarts.get_mut(index) {
-                *slot = value;
-            }
+            restarts.push(value);
         }
         let mut previous = None;
         for index in 0..n_items_usize {
@@ -1434,9 +1430,7 @@ impl<'a> RawNode<'a> {
                 ));
             }
             previous = Some(value);
-            if let Some(slot) = slots.get_mut(index) {
-                *slot = value;
-            }
+            slots.push(value);
         }
         if usize::from(slots.first().copied().unwrap_or(0)) != items_start_usize
             || usize::from(restarts.first().copied().unwrap_or(0)) != items_start_usize
@@ -1472,8 +1466,8 @@ impl<'a> RawNode<'a> {
             interval,
             slots,
             restarts,
-            name_lens: [0; MAX_ITEMS_PER_PAGE],
-            zone_entry: [0; MAX_ZONE_BITS],
+            name_lens: vec![0_u8; n_items_usize],
+            zone_entry: vec![0_u64; n_items_usize.div_ceil(64)],
         })
     }
 
@@ -2814,30 +2808,10 @@ impl RawNode<'_> {
             header: self.header,
             interval: self.interval,
             page_size: self.page_size,
-            slots: self
-                .slots
-                .get(..self.n_items())
-                .unwrap_or(&[])
-                .to_vec()
-                .into_boxed_slice(),
-            restarts: self
-                .restarts
-                .get(..self.n_restarts())
-                .unwrap_or(&[])
-                .to_vec()
-                .into_boxed_slice(),
-            name_lens: self
-                .name_lens
-                .get(..self.n_items())
-                .unwrap_or(&[])
-                .to_vec()
-                .into_boxed_slice(),
-            zone_entry: self
-                .zone_entry
-                .get(..self.n_items().div_ceil(64))
-                .unwrap_or(&[])
-                .to_vec()
-                .into_boxed_slice(),
+            slots: self.slots.into_boxed_slice(),
+            restarts: self.restarts.into_boxed_slice(),
+            name_lens: self.name_lens.into_boxed_slice(),
+            zone_entry: self.zone_entry.into_boxed_slice(),
             order_keys,
         }
     }

@@ -75,6 +75,10 @@
   единого `Mutex` на все транспорты.
 - `pulse-resolver`: `EncodeScratch` в thread-local, кеш-хит не создаёт 5 КБ
   состояния на ответ.
+- Холодная валидация узла: `RawNode` больше не держит массивы
+  `slots/restarts/name_lens/zone_entry` на стеке (~5 КБ); используются `Vec`,
+  которые переходят в `NodeMeta` без копирования. `per_request_no_cache`
+  ~9.26 µs → ~8.64 µs.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.
