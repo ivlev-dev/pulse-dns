@@ -319,17 +319,18 @@ struct SlotView {
 ///
 /// `!Send`/`!Sync`: слот принадлежит потоку (пины — per-thread; мёртвый поток
 /// живого процесса не вытесняется, §6.5).
-pub struct Reader<'a> {
-    table: &'a PinTable,
+pub struct Reader {
+    table: Arc<PinTable>,
     /// Межпроцессная reader table (ADR 0007 §5); `None` — single-process.
-    shared: Option<&'a SharedCoord>,
+    shared: Option<Arc<SharedCoord>>,
     shared_slot: Option<usize>,
     index: usize,
     token: u64,
     _not_send: PhantomData<Rc<()>>,
 }
 
-impl std::fmt::Debug for Reader<'_> {
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for Reader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Reader")
             .field("slot", &self.index)
@@ -339,13 +340,13 @@ impl std::fmt::Debug for Reader<'_> {
     }
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     /// Занимает свободный слот.
     ///
     /// # Errors
     ///
     /// `TooManyReaders` — все слоты заняты.
-    pub fn register(table: &'a PinTable) -> Result<Self, ParallelError> {
+    pub fn register(table: Arc<PinTable>) -> Result<Self, ParallelError> {
         let (index, token) = table.register()?;
         Ok(Self {
             table,
@@ -363,8 +364,8 @@ impl<'a> Reader<'a> {
     ///
     /// `TooManyReaders` — все слоты (локальные или общие) заняты.
     pub(crate) fn register_shared(
-        table: &'a PinTable,
-        coord: &'a SharedCoord,
+        table: Arc<PinTable>,
+        coord: Arc<SharedCoord>,
     ) -> Result<Self, ParallelError> {
         let (index, token) = table.register()?;
         let identity = self_identity();
@@ -405,14 +406,18 @@ impl<'a> Reader<'a> {
     /// Пин заимствует читателя на всё время жизни: слот нельзя освободить,
     /// пока жив хотя бы один `PinGuard`.
     #[must_use]
-    pub fn pin(&'a self, zone: u32, version: u64, epoch: u64) -> PinGuard<'a> {
-        if let (Some(coord), Some(slot)) = (self.shared, self.shared_slot) {
+    pub fn pin(&self, zone: u32, version: u64, epoch: u64) -> PinGuard<'_> {
+        if let (Some(coord), Some(slot)) = (&self.shared, self.shared_slot) {
             let pin = coord.reader_pin(slot, zone, version, epoch);
             return PinGuard {
-                table: self.table,
+                table: self.table.as_ref(),
                 index: self.index,
                 key: PinKey::Zone(READER_PINS),
-                shared: Some(SharedPin { coord, slot, pin }),
+                shared: Some(SharedPin {
+                    coord: coord.as_ref(),
+                    slot,
+                    pin,
+                }),
                 zone,
                 version,
                 _not_send: PhantomData,
@@ -420,7 +425,7 @@ impl<'a> Reader<'a> {
         }
         let key = self.table.pin_zone(self.index, zone, version, epoch);
         PinGuard {
-            table: self.table,
+            table: self.table.as_ref(),
             index: self.index,
             key,
             shared: None,
@@ -431,9 +436,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl Drop for Reader<'_> {
+impl Drop for Reader {
     fn drop(&mut self) {
-        if let (Some(coord), Some(slot)) = (self.shared, self.shared_slot) {
+        if let (Some(coord), Some(slot)) = (&self.shared, self.shared_slot) {
             coord.reader_unregister(slot, self_identity());
         }
         self.table.unregister(self.index, self.token);

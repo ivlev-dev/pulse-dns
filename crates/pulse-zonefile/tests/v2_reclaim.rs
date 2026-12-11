@@ -473,7 +473,7 @@ fn named(zone: usize, index: u32) -> NameRle {
 
 fn retry_read<'a>(
     zones: &'a ParallelZones<'a>,
-    reader: &'a pulse_zonefile::parallel::Reader<'a>,
+    reader: &'a pulse_zonefile::parallel::Reader,
     origin: &NameRle,
 ) -> pulse_zonefile::parallel::ZoneReader<'a> {
     for _ in 0..64 {

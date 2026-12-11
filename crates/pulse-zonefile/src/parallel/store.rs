@@ -14,6 +14,7 @@
 //! подтверждает слоты. Смерть лидера не теряет коммит: lease снимает ядро, а
 //! повтор фазы 2 идемпотентен (`head.version == request.version`).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -389,6 +390,10 @@ pub struct StoreStats {
     pub pending_floor: u64,
 }
 
+thread_local! {
+    static THREAD_READER: RefCell<Option<(usize, Reader)>> = const { RefCell::new(None) };
+}
+
 /// Открытый v2-стор.
 ///
 /// Обёртка [`std::sync::Arc`] рекомендована: все методы принимают `&self`.
@@ -416,7 +421,7 @@ pub struct ParallelStore {
     zone_guard: Box<[AtomicU32]>,
     zone_state: Box<[AtomicU8]>,
     chain_depth: Box<[AtomicU32]>,
-    pins: PinTable,
+    pins: Arc<PinTable>,
     gc: GcState,
     leases: Box<[Mutex<()>]>,
     raw_cache: Option<PageCacheV2>,
@@ -782,7 +787,7 @@ impl ParallelStore {
         let zone_state = allocate_u8(geometry.max_zones(), 0)?;
         let chain_depth = allocate_u32(geometry.max_zones(), CHAIN_UNKNOWN)?;
         let durable_versions = allocate_u64(geometry.max_zones(), 0)?;
-        let pins = PinTable::new(geometry.reader_slots().min(READER_SLOTS_V2))?;
+        let pins = Arc::new(PinTable::new(geometry.reader_slots().min(READER_SLOTS_V2))?);
         let gc = GcState::new(geometry.max_zones())?;
         let leases = allocate_leases()?;
         // В multi-режиме номер страницы может быть переиспользован другим
@@ -938,7 +943,7 @@ impl ParallelStore {
                 slot.store(entry.version, Ordering::Release);
             }
         }
-        let pins = PinTable::new(geometry.reader_slots().min(READER_SLOTS_V2))?;
+        let pins = Arc::new(PinTable::new(geometry.reader_slots().min(READER_SLOTS_V2))?);
         let gc = GcState::new(geometry.max_zones())?;
         let leases = allocate_leases()?;
         let (raw_cache, node_cache) = make_caches(config.page_cache_entries, config.multi_process);
@@ -1259,11 +1264,49 @@ impl ParallelStore {
     /// # Errors
     ///
     /// `TooManyReaders` — все слоты заняты.
-    pub fn reader(&self) -> Result<Reader<'_>, ParallelError> {
+    pub fn reader(&self) -> Result<Reader, ParallelError> {
         match &self.shared {
-            Some(coord) => Reader::register_shared(&self.pins, coord),
-            None => Reader::register(&self.pins),
+            Some(coord) => Reader::register_shared(Arc::clone(&self.pins), Arc::clone(coord)),
+            None => Reader::register(Arc::clone(&self.pins)),
         }
+    }
+
+    /// Переиспользует reader текущего потока для этого стора.
+    ///
+    /// Reader держит только слот регистрации; пины зон снимаются при drop
+    /// `ZoneReader`, поэтому между запросами reclaim не блокируется.
+    ///
+    /// # Errors
+    ///
+    /// `TooManyReaders` — нет свободного слота; ошибки `f`.
+    pub fn with_thread_reader<T>(
+        &self,
+        f: impl FnOnce(&Reader) -> Result<T, ParallelError>,
+    ) -> Result<T, ParallelError> {
+        let key = std::ptr::from_ref(self) as usize;
+        THREAD_READER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let replace = slot.as_ref().is_none_or(|(stored, _)| *stored != key);
+            if replace {
+                let mut attempts = 0_u32;
+                let reader = loop {
+                    match self.reader() {
+                        Ok(reader) => break reader,
+                        Err(ParallelError::TooManyReaders) if attempts < 64 => {
+                            attempts = attempts.saturating_add(1);
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                *slot = Some((key, reader));
+            }
+            let reader = slot
+                .as_ref()
+                .map(|(_, reader)| reader)
+                .ok_or(ParallelError::TooManyReaders)?;
+            f(reader)
+        })
     }
 
     /// Текущая причина `write_locked`.
@@ -4226,7 +4269,7 @@ impl ParallelStore {
     /// read-only; `ReaderContended` — churn публикаций, retryable.
     pub fn zone_snapshot<'a>(
         &'a self,
-        reader: &'a Reader<'a>,
+        reader: &'a Reader,
         zone: u32,
     ) -> Result<ZoneSnapshot<'a>, ParallelError> {
         if let Some(coord) = &self.shared {
@@ -4310,7 +4353,7 @@ impl ParallelStore {
     /// новую версию, либо писатель увидит пин и не перезапишет ячейку.
     fn zone_snapshot_shared<'a>(
         &'a self,
-        reader: &'a Reader<'a>,
+        reader: &'a Reader,
         zone: u32,
         coord: &'a SharedCoord,
     ) -> Result<ZoneSnapshot<'a>, ParallelError> {

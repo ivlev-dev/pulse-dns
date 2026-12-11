@@ -879,29 +879,23 @@ impl ZoneStore {
         f: impl FnOnce(&ZoneReader<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
         self.stats.pin();
-        // Слоты читателей ограничены (1024). Под пиком параллельных запросов
-        // слот освобождается за микросекунды — короткий retry вместо отказа.
-        let mut reader_attempts = 0_u32;
-        let reader = loop {
-            match self.store.reader() {
-                Ok(reader) => break reader,
-                Err(ParallelError::TooManyReaders) if reader_attempts < READ_RETRIES => {
-                    reader_attempts = reader_attempts.saturating_add(1);
-                    thread::sleep(Duration::from_micros(50));
+        self.store
+            .with_thread_reader(|reader| {
+                let mut attempt = 0_u32;
+                loop {
+                    match ZoneReader::open(&self.store, reader, apex, zone_seq) {
+                        Ok(zone) => {
+                            return f(&zone)
+                                .map_err(|error| ParallelError::Io(std::io::Error::other(error)));
+                        }
+                        Err(ParallelError::ReaderContended) if attempt < READ_RETRIES => {
+                            attempt = attempt.saturating_add(1);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(error) => return Err(self.error("reader", &error)),
-            }
-        };
-        let mut attempt = 0_u32;
-        loop {
-            match ZoneReader::open(&self.store, &reader, apex, zone_seq) {
-                Ok(zone) => return f(&zone),
-                Err(ParallelError::ReaderContended) if attempt < READ_RETRIES => {
-                    attempt = attempt.saturating_add(1);
-                }
-                Err(error) => return Err(self.error("zone snapshot", &error)),
-            }
-        }
+            })
+            .map_err(|error| self.error("zone snapshot", &error))
     }
 
     /// Ошибка стора с путём.

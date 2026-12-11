@@ -100,7 +100,7 @@ fn value_rr(value: u8) -> RrsetData {
 
 fn read_value(
     catalog: &ParallelZones<'_>,
-    reader: &pulse_zonefile::parallel::Reader<'_>,
+    reader: &pulse_zonefile::parallel::Reader,
     zone: u32,
     index: u32,
 ) -> u8 {

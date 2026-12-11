@@ -993,7 +993,7 @@ impl<'a> ParallelZones<'a> {
     /// `NoZoneVersion`, `ZoneDegraded`, `ReaderContended`, `Corrupt`.
     pub fn read<'r>(
         &'r self,
-        reader: &'r Reader<'r>,
+        reader: &'r Reader,
         origin: &NameRle,
     ) -> Result<ZoneReader<'r>, ParallelError>
     where
@@ -2515,7 +2515,7 @@ impl<'a> ZoneReader<'a> {
     /// `NoZoneVersion`, `ZoneDegraded`, `ReaderContended`, `Corrupt`.
     pub fn open(
         store: &'a ParallelStore,
-        reader: &'a Reader<'a>,
+        reader: &'a Reader,
         origin: NameRle,
         zone: u32,
     ) -> Result<Self, ParallelError> {

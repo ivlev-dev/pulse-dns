@@ -89,6 +89,12 @@
   резолвится и отправляется из отдельного пула (4 потока, очередь 1024),
   io_uring/epoll worker не блокируется. DNSCrypt UDP использует
   `prepare_udp`/`PendingQuery::seal` и тот же пул.
+- Счётчики `QueryStats`/`Stats` выровнены по cache line (`Padded`).
+- `now_unix()` в UDP больше не вызывается для обычных QUERY — только для
+  NOTIFY/UPDATE по opcode из заголовка.
+- Reader переиспользуется через thread-local (`with_thread_reader`), `Reader`
+  держит `Arc<PinTable>`/`Arc<SharedCoord>`; регистрация слота не повторяется
+  на каждый запрос.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

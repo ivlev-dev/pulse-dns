@@ -2,6 +2,27 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct Padded(AtomicU64);
+
+impl Padded {
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    fn fetch_add(&self, value: u64, ordering: Ordering) {
+        self.0.fetch_add(value, ordering);
+    }
+
+    fn try_update<F>(&self, success: Ordering, failure: Ordering, update: F) -> Result<u64, u64>
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        self.0.try_update(success, failure, update)
+    }
+}
+
 /// Счётчики процесса.
 ///
 /// Инкременты выполняются с `Relaxed`: они не участвуют в синхронизации
@@ -9,17 +30,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// останавливает обработку запросов.
 #[derive(Debug, Default)]
 pub struct Stats {
-    udp_queries: AtomicU64,
-    tcp_queries: AtomicU64,
-    responses: AtomicU64,
-    decode_errors: AtomicU64,
-    encode_errors: AtomicU64,
-    dropped: AtomicU64,
-    tcp_connections: AtomicU64,
-    tcp_rejected: AtomicU64,
-    tcp_active: AtomicU64,
-    tcp_io_errors: AtomicU64,
-    tcp_accept_errors: AtomicU64,
+    udp_queries: Padded,
+    tcp_queries: Padded,
+    responses: Padded,
+    decode_errors: Padded,
+    encode_errors: Padded,
+    dropped: Padded,
+    tcp_connections: Padded,
+    tcp_rejected: Padded,
+    tcp_active: Padded,
+    tcp_io_errors: Padded,
+    tcp_accept_errors: Padded,
 }
 
 impl Stats {

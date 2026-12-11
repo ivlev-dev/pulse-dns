@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use pulse_dns::{Flags, Opcode};
 use pulse_runtime::{BackendKind, HugePages, Reply, RuntimeConfig, ServerStats, UdpServer};
 use pulse_server::Transport;
 
@@ -33,34 +34,43 @@ impl UdpService {
             .with_cpu_affinity(cpu_affinity.to_vec())
             .with_huge_pages(huge_pages);
         let handler = move |request: &[u8], peer: SocketAddr, out: &mut [u8]| -> Reply {
-            match admin
-                .transfer()
-                .handle_notify_in(request, peer.ip(), crate::transfer::now_unix())
-            {
-                Some(crate::transfer::NotifyAction::Ignore) => return Reply::Drop,
-                Some(crate::transfer::NotifyAction::Reply(response)) => {
-                    if response.len() > out.len() {
-                        stats.drop_response();
-                        return Reply::Drop;
+            let opcode = request.get(2..4).and_then(|bytes| {
+                <[u8; 2]>::try_from(bytes)
+                    .ok()
+                    .map(|bytes| Flags::from_bits(u16::from_be_bytes(bytes)).opcode())
+            });
+            if opcode == Some(Opcode::NOTIFY) {
+                match admin.transfer().handle_notify_in(
+                    request,
+                    peer.ip(),
+                    crate::transfer::now_unix(),
+                ) {
+                    Some(crate::transfer::NotifyAction::Ignore) => return Reply::Drop,
+                    Some(crate::transfer::NotifyAction::Reply(response)) => {
+                        if response.len() > out.len() {
+                            stats.drop_response();
+                            return Reply::Drop;
+                        }
+                        out[..response.len()].copy_from_slice(&response);
+                        stats.response();
+                        return Reply::Send(response.len());
                     }
-                    out[..response.len()].copy_from_slice(&response);
-                    stats.response();
-                    return Reply::Send(response.len());
-                }
-                Some(crate::transfer::NotifyAction::Accepted { zone, response, .. }) => {
-                    if response.len() > out.len() {
-                        stats.drop_response();
-                        return Reply::Drop;
+                    Some(crate::transfer::NotifyAction::Accepted { zone, response, .. }) => {
+                        if response.len() > out.len() {
+                            stats.drop_response();
+                            return Reply::Drop;
+                        }
+                        out[..response.len()].copy_from_slice(&response);
+                        stats.response();
+                        admin.wake_secondary(&zone, std::time::Instant::now());
+                        return Reply::Send(response.len());
                     }
-                    out[..response.len()].copy_from_slice(&response);
-                    stats.response();
-                    admin.wake_secondary(&zone, std::time::Instant::now());
-                    return Reply::Send(response.len());
+                    None => {}
                 }
-                None => {}
             }
-            if let Some(response) =
-                admin.handle_dns_update(request, peer.ip(), crate::transfer::now_unix())
+            if opcode == Some(Opcode::UPDATE)
+                && let Some(response) =
+                    admin.handle_dns_update(request, peer.ip(), crate::transfer::now_unix())
             {
                 if response.len() > out.len() {
                     stats.drop_response();

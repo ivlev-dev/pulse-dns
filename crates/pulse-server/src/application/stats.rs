@@ -2,21 +2,35 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct Padded(AtomicU64);
+
+impl Padded {
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    fn fetch_add(&self, value: u64, ordering: Ordering) {
+        self.0.fetch_add(value, ordering);
+    }
+}
+
 /// Атомарные счётчики авторитетного движка.
 ///
 /// Все операции — `Relaxed`: счётчики не участвуют в синхронизации данных,
 /// важна только итоговая сумма. Инкременты не блокируют поток запроса.
 #[derive(Debug, Default)]
 pub struct QueryStats {
-    queries: AtomicU64,
-    nxdomain: AtomicU64,
-    nodata: AtomicU64,
-    refused: AtomicU64,
-    truncated: AtomicU64,
-    notimp: AtomicU64,
-    badvers: AtomicU64,
-    formerr: AtomicU64,
-    servfail: AtomicU64,
+    queries: Padded,
+    nxdomain: Padded,
+    nodata: Padded,
+    refused: Padded,
+    truncated: Padded,
+    notimp: Padded,
+    badvers: Padded,
+    formerr: Padded,
+    servfail: Padded,
 }
 
 impl QueryStats {
