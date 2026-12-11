@@ -283,7 +283,6 @@ impl ClassCounters {
 pub struct Rrl {
     config: RwLock<Arc<RrlConfig>>,
     shards: Vec<Mutex<HashMap<Key, Bucket>>>,
-    source_shards: Vec<Mutex<HashMap<Key, Bucket>>>,
     counters: [ClassCounters; 4],
 }
 
@@ -305,15 +304,12 @@ impl Rrl {
     pub fn new(config: RrlConfig) -> Result<Self, ConfigError> {
         config.validate()?;
         let mut shards = Vec::with_capacity(RRL_SHARDS);
-        let mut source_shards = Vec::with_capacity(RRL_SHARDS);
         for _ in 0..RRL_SHARDS {
             shards.push(Mutex::new(HashMap::new()));
-            source_shards.push(Mutex::new(HashMap::new()));
         }
         Ok(Self {
             config: RwLock::new(Arc::new(config)),
             shards,
-            source_shards,
             counters: std::array::from_fn(|_| ClassCounters::new()),
         })
     }
@@ -399,19 +395,14 @@ impl Rrl {
             scope: 1,
             name: 0,
         };
-        let Some(shard_mutex) = self.shards.get(shard_index(key, RRL_SHARDS)) else {
+        let Some(shard_mutex) = self.shards.get(shard_index(source_key, RRL_SHARDS)) else {
             return RrlOutcome::Allow;
         };
-        let name_limited = {
+        let (name_limited, source_limited) = {
             let mut shard = shard_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            consume(&mut shard, key, rate, per_shard, now)
-        };
-        let Some(source_mutex) = self.source_shards.get(shard_index(source_key, RRL_SHARDS)) else {
-            return RrlOutcome::Allow;
-        };
-        let source_limited = {
-            let mut shard = source_mutex.lock().unwrap_or_else(PoisonError::into_inner);
-            consume(&mut shard, source_key, config.source, per_shard, now)
+            let name = consume(&mut shard, key, rate, per_shard, now);
+            let source = consume(&mut shard, source_key, config.source, per_shard, now);
+            (name, source)
         };
         let limited = match (name_limited, source_limited) {
             (Some(name), Some(source)) => name.max(source),
@@ -444,7 +435,6 @@ impl Rrl {
         let entries = self
             .shards
             .iter()
-            .chain(self.source_shards.iter())
             .map(|shard| shard.lock().unwrap_or_else(PoisonError::into_inner).len())
             .sum();
         RrlSnapshot {
@@ -471,7 +461,7 @@ impl RrlSnapshot {
 }
 
 fn per_shard(max_entries: usize) -> usize {
-    max_entries.div_ceil(RRL_SHARDS * 2).max(1)
+    max_entries.div_ceil(RRL_SHARDS).max(1)
 }
 
 /// Списывает токен из бакета. Возвращает `None`, если ответ разрешён, иначе —
@@ -483,26 +473,27 @@ fn consume(
     per_shard: usize,
     now: Instant,
 ) -> Option<u64> {
-    if !shard.contains_key(&key) {
-        if shard.len() >= per_shard {
-            shard.retain(|_, bucket| now.saturating_duration_since(bucket.last) < STALE_AFTER);
-            while shard.len() >= per_shard {
-                let Some(victim) = shard.keys().next().copied() else {
-                    break;
-                };
-                shard.remove(&victim);
-            }
-        }
-        shard.insert(
-            key,
-            Bucket {
-                tokens: f64::from(rate.burst),
-                last: now,
-                limited: 0,
-            },
-        );
+    if let Some(bucket) = shard.get_mut(&key) {
+        return refill_and_consume(bucket, rate, now);
     }
-    let bucket = shard.get_mut(&key)?;
+    if shard.len() >= per_shard {
+        shard.retain(|_, bucket| now.saturating_duration_since(bucket.last) < STALE_AFTER);
+        while shard.len() >= per_shard {
+            let Some(victim) = shard.keys().next().copied() else {
+                break;
+            };
+            shard.remove(&victim);
+        }
+    }
+    let bucket = shard.entry(key).or_insert(Bucket {
+        tokens: f64::from(rate.burst),
+        last: now,
+        limited: 0,
+    });
+    refill_and_consume(bucket, rate, now)
+}
+
+fn refill_and_consume(bucket: &mut Bucket, rate: RrlRate, now: Instant) -> Option<u64> {
     let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
     bucket.tokens = (bucket.tokens + elapsed * rate.qps).min(f64::from(rate.burst));
     bucket.last = now;
@@ -551,7 +542,7 @@ fn shard_index(key: Key, shards: usize) -> usize {
     if shards == 0 {
         return 0;
     }
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ key.name;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     match key.source {
         IpAddr::V4(address) => {
             for byte in address.octets() {
@@ -567,7 +558,6 @@ fn shard_index(key: Key, shards: usize) -> usize {
         }
     }
     hash ^= u64::from(key.class);
-    hash ^= u64::from(key.scope);
     usize::try_from(hash % u64::try_from(shards).unwrap_or(1)).unwrap_or(0)
 }
 
