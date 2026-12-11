@@ -32,6 +32,25 @@
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct Padded(AtomicU64);
+
+impl Padded {
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    fn store(&self, value: u64, ordering: Ordering) {
+        self.0.store(value, ordering);
+    }
+
+    fn fetch_add(&self, value: u64, ordering: Ordering) {
+        self.0.fetch_add(value, ordering);
+    }
+}
+
 use std::sync::{Arc, RwLock};
 
 use crate::errors::{CorruptDetail, CorruptKind, ZoneFileError};
@@ -105,9 +124,9 @@ pub struct PageCache {
     /// `(page_no, page_txn)` (прежняя семантика без регрессий).
     generation_aware: bool,
     shards: Box<[RwLock<Vec<CacheSet>>]>,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+    hits: Padded,
+    misses: Padded,
+    evictions: Padded,
     clock: AtomicU64,
 }
 
@@ -177,9 +196,9 @@ impl PageCache {
             shards: (0..shards)
                 .map(|_| RwLock::new(vec![CacheSet::default(); per_shard]))
                 .collect(),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
+            hits: Padded::default(),
+            misses: Padded::default(),
+            evictions: Padded::default(),
             clock: AtomicU64::new(0),
         }
     }

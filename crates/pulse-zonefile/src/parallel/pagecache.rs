@@ -18,6 +18,25 @@
 //! [`PageCacheV2::with_capacity`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct Padded(AtomicU64);
+
+impl Padded {
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    fn store(&self, value: u64, ordering: Ordering) {
+        self.0.store(value, ordering);
+    }
+
+    fn fetch_add(&self, value: u64, ordering: Ordering) {
+        self.0.fetch_add(value, ordering);
+    }
+}
+
 use std::sync::{Arc, RwLock};
 
 use crate::parallel::consts::PAGE_SIZE_V2;
@@ -77,9 +96,9 @@ pub struct PageCacheV2 {
     capacity: usize,
     shard_count: usize,
     shards: Box<[RwLock<Vec<Set>>]>,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
+    hits: Padded,
+    misses: Padded,
+    evictions: Padded,
     clock: AtomicU64,
 }
 
@@ -112,9 +131,9 @@ impl PageCacheV2 {
             capacity,
             shard_count,
             shards: shards.into_boxed_slice(),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
+            hits: Padded::default(),
+            misses: Padded::default(),
+            evictions: Padded::default(),
             clock: AtomicU64::new(0),
         }
     }
