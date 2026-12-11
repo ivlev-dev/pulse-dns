@@ -318,6 +318,48 @@ impl DnscryptServer {
         self.handle_tcp_at(packet, now, handler)
     }
 
+    /// Расшифровывает UDP-пакет и возвращает отложенный запрос.
+    ///
+    /// Проверка replay выполняется сразу; ответ шифруется позже в
+    /// [`PendingQuery::seal`].
+    ///
+    /// # Errors
+    ///
+    /// Ошибки размера/разбора/аутентификации/replay.
+    pub fn prepare_udp(&self, packet: &[u8], now: u64) -> Result<PendingQuery, Error> {
+        if packet.len() > self.config.max_udp_packet {
+            return Err(Error::PacketTooLong {
+                len: packet.len(),
+                max: self.config.max_udp_packet,
+            });
+        }
+        self.prepare(packet, now, Transport::Udp)
+    }
+
+    fn prepare(
+        &self,
+        packet: &[u8],
+        now: u64,
+        transport: Transport,
+    ) -> Result<PendingQuery, Error> {
+        let parsed = self.parse_query(packet, now)?;
+        if let Some(replay) = &self.replay {
+            let mut replay = replay.lock().map_err(|_| Error::LockPoisoned)?;
+            replay.check_and_insert(parsed.client_pk.to_bytes(), parsed.client_nonce, now)?;
+        }
+        let max_packet = match transport {
+            Transport::Udp => self.config.max_udp_packet.min(packet.len()),
+            Transport::Tcp => self.config.max_tcp_packet,
+        };
+        Ok(PendingQuery {
+            shared: shared_box(&parsed.client_pk, parsed.keypair),
+            client_nonce: parsed.client_nonce,
+            query: parsed.query,
+            max_packet,
+            truncate_udp: transport == Transport::Udp && self.config.truncate_udp_responses,
+        })
+    }
+
     fn process<H: QueryHandler>(
         &self,
         packet: &[u8],
@@ -325,32 +367,11 @@ impl DnscryptServer {
         transport: Transport,
         handler: &H,
     ) -> Result<Vec<u8>, Error> {
-        let parsed = self.parse_query(packet, now)?;
-        if let Some(replay) = &self.replay {
-            let mut replay = replay.lock().map_err(|_| Error::LockPoisoned)?;
-            replay.check_and_insert(parsed.client_pk.to_bytes(), parsed.client_nonce, now)?;
-        }
+        let pending = self.prepare(packet, now, transport)?;
         let response = handler
-            .handle_query(&parsed.query)
+            .handle_query(pending.query())
             .map_err(|error| Error::Handler(error.to_string()))?;
-        if response.is_empty() {
-            return Err(Error::EmptyResponse);
-        }
-        let max_packet = match transport {
-            Transport::Udp => self.config.max_udp_packet.min(packet.len()),
-            Transport::Tcp => self.config.max_tcp_packet,
-        };
-        let shared = shared_box(&parsed.client_pk, parsed.keypair);
-        match Self::seal_response(&shared, &parsed.client_nonce, &response, max_packet) {
-            Ok(response_packet) => Ok(response_packet),
-            Err(Error::ResponseTooLarge { .. })
-                if transport == Transport::Udp && self.config.truncate_udp_responses =>
-            {
-                let truncated = truncate_dns(&response)?;
-                Self::seal_response(&shared, &parsed.client_nonce, &truncated, max_packet)
-            }
-            Err(error) => Err(error),
-        }
+        pending.seal(&response)
     }
 
     fn parse_query<'a>(&'a self, packet: &[u8], now: u64) -> Result<ParsedQuery<'a>, Error> {
@@ -431,6 +452,52 @@ struct ParsedQuery<'a> {
     client_pk: ResolverPublicKey,
     client_nonce: [u8; HALF_NONCE_LEN],
     query: Zeroizing<Vec<u8>>,
+}
+
+/// Расшифрованный UDP-запрос, ожидающий готовый DNS-ответ.
+pub struct PendingQuery {
+    shared: crypto_box::ChaChaBox,
+    client_nonce: [u8; HALF_NONCE_LEN],
+    query: Zeroizing<Vec<u8>>,
+    max_packet: usize,
+    truncate_udp: bool,
+}
+
+impl PendingQuery {
+    /// Расшифрованный DNS-запрос.
+    #[must_use]
+    pub fn query(&self) -> &[u8] {
+        &self.query
+    }
+
+    /// Шифрует готовый DNS-ответ.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::EmptyResponse`] или ошибка шифрования/размера.
+    pub fn seal(self, response: &[u8]) -> Result<Vec<u8>, Error> {
+        if response.is_empty() {
+            return Err(Error::EmptyResponse);
+        }
+        match DnscryptServer::seal_response(
+            &self.shared,
+            &self.client_nonce,
+            response,
+            self.max_packet,
+        ) {
+            Ok(packet) => Ok(packet),
+            Err(Error::ResponseTooLarge { .. }) if self.truncate_udp => {
+                let truncated = truncate_dns(response)?;
+                DnscryptServer::seal_response(
+                    &self.shared,
+                    &self.client_nonce,
+                    &truncated,
+                    self.max_packet,
+                )
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Кодирует TCP-кадр: 2 байта длины (big-endian) + payload.

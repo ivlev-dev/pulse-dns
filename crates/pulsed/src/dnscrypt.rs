@@ -457,23 +457,37 @@ impl DnscryptService {
         let serial = certificate.serial();
         let valid_until = certificate.ts_end();
 
+        let dnscrypt = Arc::new(dnscrypt);
         let handler = move |packet: &[u8], peer: SocketAddr, out: &mut [u8]| -> Reply {
             metrics.dnscrypt_packet();
+            let now = crate::transfer::now_unix();
+            let Ok(pending) = dnscrypt.prepare_udp(packet, now) else {
+                metrics.dnscrypt_error();
+                return Reply::Drop;
+            };
+            if let Some(job) = admin.handle_forward_deferred(pending.query(), Some(peer.ip())) {
+                let stats = Arc::clone(&stats);
+                let metrics = Arc::clone(&metrics);
+                return Reply::Deferred(Box::new(move || {
+                    let response = job()?;
+                    let sealed = pending.seal(&response).ok()?;
+                    metrics.dnscrypt_query();
+                    metrics.dnscrypt_response();
+                    stats.response();
+                    Some(sealed)
+                }));
+            }
             let engine = admin.engine();
             let inner = |query: &[u8]| -> Result<Vec<u8>, NoResponse> {
-                if let Some(response) =
-                    admin.handle_dns_update(query, peer.ip(), crate::transfer::now_unix())
-                {
-                    return Ok(response);
-                }
-                if let Some(response) = admin.handle_forward(query, Transport::Udp, Some(peer.ip()))
-                {
+                if let Some(response) = admin.handle_dns_update(query, peer.ip(), now) {
                     return Ok(response);
                 }
                 dns::respond(query, Transport::Udp, Some(peer.ip()), &engine, &stats)
                     .ok_or(NoResponse)
             };
-            let Ok(response) = dnscrypt.handle_udp(packet, &inner) else {
+            let Ok(response) = inner(pending.query())
+                .and_then(|response| pending.seal(&response).map_err(|_| NoResponse))
+            else {
                 metrics.dnscrypt_error();
                 return Reply::Drop;
             };
