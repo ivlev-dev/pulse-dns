@@ -3,14 +3,26 @@
 use std::net::SocketAddr;
 
 /// Решение обработчика по одной датаграмме.
-#[derive(Debug)]
 pub enum Reply {
     /// Ответ лежит в предоставленном буфере, длина — в байтах.
     Send(usize),
     /// Ответ во владеющем буфере: ядро скопирует его в TX-слот.
     Owned(Vec<u8>),
+    /// Ответ будет вычислен и отправлен позже из отдельного пула.
+    Deferred(Box<dyn FnOnce() -> Option<Vec<u8>> + Send>),
     /// Ответа нет (например, запрос отброшен политикой).
     Drop,
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Send(len) => formatter.debug_tuple("Send").field(len).finish(),
+            Self::Owned(bytes) => formatter.debug_tuple("Owned").field(&bytes.len()).finish(),
+            Self::Deferred(_) => formatter.write_str("Deferred(..)"),
+            Self::Drop => formatter.write_str("Drop"),
+        }
+    }
 }
 
 impl Reply {

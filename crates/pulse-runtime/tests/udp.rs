@@ -689,3 +689,22 @@ fn bind_error_carries_address_context() {
         }
     }
 }
+
+#[test]
+fn deferred_reply_is_sent_from_pool() {
+    fn deferred(request: &[u8], _peer: SocketAddr, _out: &mut [u8]) -> Reply {
+        let payload = request.to_vec();
+        Reply::Deferred(Box::new(move || {
+            thread::sleep(Duration::from_millis(5));
+            Some(payload)
+        }))
+    }
+
+    let server = UdpServer::bind("127.0.0.1:0".parse().unwrap(), deferred, 1).unwrap();
+    server.start().unwrap();
+    let socket = client(server.local_addr());
+    socket.send(b"deferred").unwrap();
+    let reply = recv_until(&socket, Instant::now() + DEADLINE).expect("deferred reply");
+    assert_eq!(reply, b"deferred");
+    server.shutdown().unwrap();
+}

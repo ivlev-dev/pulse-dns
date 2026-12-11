@@ -70,15 +70,15 @@ impl UdpService {
                 stats.response();
                 return Reply::Send(response.len());
             }
-            if let Some(response) = admin.handle_forward(request, Transport::Udp, Some(peer.ip())) {
-                if response.len() > out.len() {
-                    stats.drop_response();
-                    return Reply::Drop;
-                }
-                out[..response.len()].copy_from_slice(&response);
-                stats.udp_query();
-                stats.response();
-                return Reply::Send(response.len());
+            if let Some(job) = admin.handle_forward_deferred(request, Some(peer.ip())) {
+                let stats = Arc::clone(&stats);
+                return Reply::Deferred(Box::new(move || {
+                    let response = job();
+                    if response.is_some() {
+                        stats.response();
+                    }
+                    response
+                }));
             }
             let engine = admin.engine();
             let Some(len) = dns::respond_into(

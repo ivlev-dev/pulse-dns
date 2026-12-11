@@ -85,6 +85,9 @@
   кеша — одновременные запросы одного имени не создают лавину upstream.
 - Denial fallback: вместо материализации всей зоны на NXDOMAIN —
   predecessor-поиск по B+tree для NSEC/NSEC3 (без линейного скана).
+- UDP forward: `Reply::Deferred` в `pulse-runtime` — forward-ответ
+  резолвится и отправляется из отдельного пула (4 потока, очередь 1024),
+  io_uring/epoll worker не блокируется. DNSCrypt UDP пока синхронный.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

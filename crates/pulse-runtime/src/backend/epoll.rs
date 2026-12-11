@@ -328,6 +328,12 @@ fn dgram_loop(
                     tx.bufs[slot][..bytes.len()].copy_from_slice(&bytes);
                     bytes.len()
                 }
+                Reply::Deferred(job) => {
+                    if !crate::defer::spawn(peer, dst, fd, job) {
+                        counters.response_dropped();
+                    }
+                    continue;
+                }
                 Reply::Drop => continue,
             };
             // Больше, чем дали, отправлять нельзя: это хвост чужого ответа.

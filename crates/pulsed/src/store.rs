@@ -328,6 +328,53 @@ impl SharedZoneAdmin {
         response.encode(&EncodeOptions::compressed()).ok()
     }
 
+    /// Готовит отложенный ответ forward-зоны для UDP-пула.
+    ///
+    /// `None` — это не forward-зона. Замыкание само декодирует/резолвит и
+    /// кодирует ответ уже в потоке пула, не занимая io_uring worker.
+    pub(crate) fn handle_forward_deferred(
+        &self,
+        request: &[u8],
+        source: Option<std::net::IpAddr>,
+    ) -> Option<Box<dyn FnOnce() -> Option<Vec<u8>> + Send>> {
+        if !self.has_forward.load(Ordering::Relaxed) {
+            return None;
+        }
+        let origin = if let Some(parsed) = MessageRef::decode_simple_edns(request) {
+            let qname = parsed.qname()?;
+            self.forward_origin(qname)?
+        } else {
+            let message = Message::decode(request, &DecodeLimits::default()).ok()?;
+            let qname = message.questions().first()?.qname();
+            self.forward_origin(NameRef::from_name(qname))?
+        };
+        let message = Message::decode(request, &DecodeLimits::default()).ok()?;
+        let extra = self.extra(&origin);
+        if let Some(source) = source
+            && extra
+                .allow_query_acl
+                .as_ref()
+                .is_some_and(|acl| !acl.allows(source))
+        {
+            let mut response = Message::response(&message);
+            response.set_rcode(Rcode::REFUSED);
+            let bytes = response.encode(&EncodeOptions::compressed()).ok();
+            return Some(Box::new(move || bytes));
+        }
+        let resolver = self
+            .forwarders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&origin)
+            .cloned()?;
+        Some(Box::new(move || {
+            resolver
+                .resolve(&message)
+                .encode(&EncodeOptions::compressed())
+                .ok()
+        }))
+    }
+
     /// Перечитывает state-файл управляемых ключей.
     pub(crate) fn reload_tsig_keys(&self) -> Result<usize, String> {
         self.tsig_keys.reload().map_err(|error| error.to_string())

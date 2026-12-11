@@ -144,6 +144,7 @@
 pub mod affinity;
 mod backend;
 mod config;
+mod defer;
 mod error;
 mod handler;
 pub mod mem;

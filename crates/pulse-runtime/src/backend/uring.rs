@@ -487,7 +487,7 @@ pub(crate) struct UringWorker {
     // операции отменены, а буферы ещё живы.
     ring: IoUring,
     /// Владеет fd сокета; ring использует только номер.
-    _socket: OwnedFd,
+    socket: OwnedFd,
     fd_target: FdRef,
     wake_target: FdRef,
     cfg: Arc<RuntimeConfig>,
@@ -586,7 +586,7 @@ impl UringWorker {
 
         let mut worker = Self {
             ring,
-            _socket: socket,
+            socket,
             fd_target,
             wake_target,
             handler,
@@ -842,6 +842,7 @@ impl UringWorker {
                         &mut self.stats,
                         &mut self.sq_ops,
                         self.fd_target,
+                        self.socket.as_raw_fd(),
                     ),
                     None => self.stats.recv_errors += 1,
                 }
@@ -885,6 +886,7 @@ impl UringWorker {
             &mut self.stats,
             &mut self.sq_ops,
             self.fd_target,
+            self.socket.as_raw_fd(),
         );
     }
 
@@ -1149,6 +1151,7 @@ fn respond(
     stats: &mut WorkerStats,
     sq_ops: &mut Vec<squeue::Entry>,
     fd: FdRef,
+    raw_fd: RawFd,
 ) {
     stats.packets_received += 1;
     stats.bytes_received += payload.len() as u64;
@@ -1183,6 +1186,13 @@ fn respond(
                 return;
             }
             bytes.len()
+        }
+        Reply::Deferred(job) => {
+            tx.release(slot);
+            if !crate::defer::spawn(peer, dst, raw_fd, job) {
+                stats.responses_dropped += 1;
+            }
+            return;
         }
         Reply::Drop => {
             tx.release(slot);
