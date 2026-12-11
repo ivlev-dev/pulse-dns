@@ -159,10 +159,14 @@ impl PinTable {
                     .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
             slot.seq.fetch_add(1, Ordering::AcqRel);
             for pin in &slot.pins {
-                pin.clear();
+                if pin.zone.load(Ordering::Relaxed) != 0 {
+                    pin.clear();
+                }
             }
-            slot.overflow_count.store(0, Ordering::Release);
-            slot.overflow_epoch.store(NO_VERSION, Ordering::Release);
+            if slot.overflow_count.load(Ordering::Relaxed) != 0 {
+                slot.overflow_count.store(0, Ordering::Release);
+                slot.overflow_epoch.store(NO_VERSION, Ordering::Release);
+            }
             slot.seq.fetch_add(1, Ordering::Release);
         }
     }
