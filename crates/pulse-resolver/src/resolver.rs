@@ -6,11 +6,11 @@
 //! клиенту.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pulse_dns::{
@@ -303,6 +303,78 @@ pub(crate) struct Inner {
     pub(crate) upstream_counters: Arc<UpstreamCounters>,
     pub(crate) root_hints: Vec<SocketAddr>,
     pub(crate) counters: RuntimeCounters,
+    inflight: Arc<Mutex<HashMap<InflightKey, Arc<Inflight>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InflightKey {
+    qname: Vec<u8>,
+    qtype: u16,
+    qclass: u16,
+    rd: bool,
+    cd: bool,
+    dnssec_ok: bool,
+    edns_payload: Option<u16>,
+}
+
+#[derive(Debug)]
+enum InflightState {
+    Pending,
+    Done(Option<Message>),
+}
+
+#[derive(Debug)]
+struct Inflight {
+    state: Mutex<InflightState>,
+    ready: Condvar,
+}
+
+impl Inflight {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InflightState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+struct InflightLeader {
+    map: Arc<Mutex<HashMap<InflightKey, Arc<Inflight>>>>,
+    key: InflightKey,
+    entry: Arc<Inflight>,
+    finished: bool,
+}
+
+impl InflightLeader {
+    fn finish(mut self, response: Option<Message>) {
+        self.finished = true;
+        self.publish(response);
+    }
+
+    fn publish(&self, response: Option<Message>) {
+        {
+            let mut state = self
+                .entry
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = InflightState::Done(response);
+        }
+        self.entry.ready.notify_all();
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(&self.key);
+    }
+}
+
+impl Drop for InflightLeader {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.publish(None);
+        }
+    }
 }
 
 /// Параметры EDNS0 запроса, нужные для кодирования ответа.
@@ -455,6 +527,7 @@ impl Resolver {
                 upstream_counters,
                 root_hints,
                 counters: RuntimeCounters::default(),
+                inflight: Arc::new(Mutex::new(HashMap::new())),
             }),
         })
     }
@@ -479,6 +552,86 @@ impl Resolver {
             Err(error) => {
                 self.inner.counters.servfail.fetch_add(1, Ordering::Relaxed);
                 error_response(request, error.rcode())
+            }
+        }
+    }
+
+    fn inflight_execute<F>(
+        &self,
+        key: InflightKey,
+        request: &Message,
+        context: &ResolveContext,
+        resolve: F,
+    ) -> Result<Message, ResolverError>
+    where
+        F: FnOnce() -> Result<Message, ResolverError>,
+    {
+        let (entry, leader) = {
+            let mut map = self
+                .inner
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get(&key) {
+                (Arc::clone(entry), false)
+            } else {
+                let entry = Arc::new(Inflight::new());
+                map.insert(key.clone(), Arc::clone(&entry));
+                (entry, true)
+            }
+        };
+        if !leader {
+            return Self::wait_inflight(&entry, request.id(), context);
+        }
+        let guard = InflightLeader {
+            map: Arc::clone(&self.inner.inflight),
+            key,
+            entry,
+            finished: false,
+        };
+        let result = resolve();
+        match &result {
+            Ok(response) => guard.finish(Some(response.clone())),
+            Err(_) => guard.finish(None),
+        }
+        result
+    }
+
+    fn wait_inflight(
+        entry: &Inflight,
+        id: u16,
+        context: &ResolveContext,
+    ) -> Result<Message, ResolverError> {
+        let deadline = context.deadline();
+        let mut state = entry
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match &*state {
+                InflightState::Done(Some(response)) => {
+                    let mut response = response.clone();
+                    response.set_id(id);
+                    return Ok(response);
+                }
+                InflightState::Done(None) => {
+                    return Err(ResolverError::Transport {
+                        reason: "singleflight leader failed".to_owned(),
+                    });
+                }
+                InflightState::Pending => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(ResolverError::Timeout);
+            }
+            let (next, timeout) = entry
+                .ready
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if timeout.timed_out() && matches!(*state, InflightState::Pending) {
+                return Err(ResolverError::Timeout);
             }
         }
     }
@@ -878,143 +1031,154 @@ impl Resolver {
         }
 
         let dnssec_ok = validation_enabled || request_do(request);
-        let resolution = match &self.inner.config.mode {
-            Mode::Forward(_) => forward::resolve(self, qname, qtype, dnssec_ok, context)?,
-            Mode::Iterative(_) => iterative::resolve(self, qname, qtype, dnssec_ok, context)?,
+        let key = InflightKey {
+            qname: qname.as_wire().to_vec(),
+            qtype: qtype.as_u16(),
+            qclass: question.qclass().as_u16(),
+            rd: request.flags().rd(),
+            cd: request.flags().cd(),
+            dnssec_ok,
+            edns_payload: request.edns().map(pulse_dns::Edns::udp_payload_size),
         };
+        self.inflight_execute(key, request, context, || {
+            let resolution = match &self.inner.config.mode {
+                Mode::Forward(_) => forward::resolve(self, qname, qtype, dnssec_ok, context)?,
+                Mode::Iterative(_) => iterative::resolve(self, qname, qtype, dnssec_ok, context)?,
+            };
 
-        let (security, validated) = if validation_enabled {
-            let outcome = match dnssec::validate(self, qname, qtype, &resolution, context) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if matches!(error, ResolverError::Bogus { .. }) {
+            let (security, validated) = if validation_enabled {
+                let outcome = match dnssec::validate(self, qname, qtype, &resolution, context) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        if matches!(error, ResolverError::Bogus { .. }) {
+                            self.inner
+                                .counters
+                                .dnssec_bogus
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(error);
+                    }
+                };
+                match outcome.state {
+                    Security::Secure => {
                         self.inner
                             .counters
-                            .dnssec_bogus
+                            .dnssec_secure
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    return Err(error);
+                    Security::Insecure => {
+                        self.inner
+                            .counters
+                            .dnssec_insecure
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Security::Unvalidated => {}
                 }
+                (outcome.state, outcome.validated)
+            } else {
+                (Security::Unvalidated, HashSet::new())
             };
-            match outcome.state {
-                Security::Secure => {
-                    self.inner
-                        .counters
-                        .dnssec_secure
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Security::Insecure => {
-                    self.inner
-                        .counters
-                        .dnssec_insecure
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Security::Unvalidated => {}
-            }
-            (outcome.state, outcome.validated)
-        } else {
-            (Security::Unvalidated, HashSet::new())
-        };
 
-        if resolution.answers.is_empty() && find_soa(&resolution.authority).is_some() {
-            if let Some(ttl) = negative_ttl(&resolution.authority) {
-                let secure = cache_security(security);
-                self.inner.cache.insert_negative(
-                    qname,
-                    qtype,
-                    resolution.rcode,
-                    &resolution.authority,
-                    ttl,
-                    secure,
-                );
-            }
-        } else if security != Security::Unvalidated {
-            for group in group_rrsets(&resolution.answers) {
-                if !group.owner.is_subdomain_of(&resolution.zone) {
-                    continue;
-                }
-                let secure = if security == Security::Secure
-                    && validated.contains(&(group.owner.clone(), group.rr_type))
-                {
-                    crate::cache::SecurityState::Secure
-                } else {
-                    crate::cache::SecurityState::Insecure
-                };
-                let records: Vec<Record> = resolution
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.owner() == &group.owner && record.rr_type() == group.rr_type
-                    })
-                    .cloned()
-                    .collect();
-                self.inner.cache.insert_rrset(
-                    &group.owner,
-                    group.rr_type,
-                    Rclass::IN,
-                    &records,
-                    secure,
-                );
-                let signatures: Vec<Record> = resolution
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.owner() == &group.owner && record.rr_type() == Rtype::RRSIG
-                    })
-                    .cloned()
-                    .collect();
-                if !signatures.is_empty() {
-                    self.inner.cache.insert_rrset(
-                        &group.owner,
-                        Rtype::RRSIG,
-                        Rclass::IN,
-                        &signatures,
+            if resolution.answers.is_empty() && find_soa(&resolution.authority).is_some() {
+                if let Some(ttl) = negative_ttl(&resolution.authority) {
+                    let secure = cache_security(security);
+                    self.inner.cache.insert_negative(
+                        qname,
+                        qtype,
+                        resolution.rcode,
+                        &resolution.authority,
+                        ttl,
                         secure,
                     );
                 }
-            }
-        } else {
-            for group in group_rrsets(&resolution.answers) {
-                if !group.owner.is_subdomain_of(&resolution.zone) {
-                    continue;
-                }
-                let records: Vec<Record> = resolution
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.owner() == &group.owner && record.rr_type() == group.rr_type
-                    })
-                    .cloned()
-                    .collect();
-                self.inner.cache.insert_rrset(
-                    &group.owner,
-                    group.rr_type,
-                    Rclass::IN,
-                    &records,
-                    crate::cache::SecurityState::Unvalidated,
-                );
-                let signatures: Vec<Record> = resolution
-                    .answers
-                    .iter()
-                    .filter(|record| {
-                        record.owner() == &group.owner && record.rr_type() == Rtype::RRSIG
-                    })
-                    .cloned()
-                    .collect();
-                if !signatures.is_empty() {
+            } else if security != Security::Unvalidated {
+                for group in group_rrsets(&resolution.answers) {
+                    if !group.owner.is_subdomain_of(&resolution.zone) {
+                        continue;
+                    }
+                    let secure = if security == Security::Secure
+                        && validated.contains(&(group.owner.clone(), group.rr_type))
+                    {
+                        crate::cache::SecurityState::Secure
+                    } else {
+                        crate::cache::SecurityState::Insecure
+                    };
+                    let records: Vec<Record> = resolution
+                        .answers
+                        .iter()
+                        .filter(|record| {
+                            record.owner() == &group.owner && record.rr_type() == group.rr_type
+                        })
+                        .cloned()
+                        .collect();
                     self.inner.cache.insert_rrset(
                         &group.owner,
-                        Rtype::RRSIG,
+                        group.rr_type,
                         Rclass::IN,
-                        &signatures,
+                        &records,
+                        secure,
+                    );
+                    let signatures: Vec<Record> = resolution
+                        .answers
+                        .iter()
+                        .filter(|record| {
+                            record.owner() == &group.owner && record.rr_type() == Rtype::RRSIG
+                        })
+                        .cloned()
+                        .collect();
+                    if !signatures.is_empty() {
+                        self.inner.cache.insert_rrset(
+                            &group.owner,
+                            Rtype::RRSIG,
+                            Rclass::IN,
+                            &signatures,
+                            secure,
+                        );
+                    }
+                }
+            } else {
+                for group in group_rrsets(&resolution.answers) {
+                    if !group.owner.is_subdomain_of(&resolution.zone) {
+                        continue;
+                    }
+                    let records: Vec<Record> = resolution
+                        .answers
+                        .iter()
+                        .filter(|record| {
+                            record.owner() == &group.owner && record.rr_type() == group.rr_type
+                        })
+                        .cloned()
+                        .collect();
+                    self.inner.cache.insert_rrset(
+                        &group.owner,
+                        group.rr_type,
+                        Rclass::IN,
+                        &records,
                         crate::cache::SecurityState::Unvalidated,
                     );
+                    let signatures: Vec<Record> = resolution
+                        .answers
+                        .iter()
+                        .filter(|record| {
+                            record.owner() == &group.owner && record.rr_type() == Rtype::RRSIG
+                        })
+                        .cloned()
+                        .collect();
+                    if !signatures.is_empty() {
+                        self.inner.cache.insert_rrset(
+                            &group.owner,
+                            Rtype::RRSIG,
+                            Rclass::IN,
+                            &signatures,
+                            crate::cache::SecurityState::Unvalidated,
+                        );
+                    }
                 }
             }
-        }
 
-        let ad = validation_enabled && security == Security::Secure;
-        Ok(resolution_response(request, &resolution, ad))
+            let ad = validation_enabled && security == Security::Secure;
+            Ok(resolution_response(request, &resolution, ad))
+        })
     }
 
     /// Пытается собрать ответ из кеша прямо в `out`.
