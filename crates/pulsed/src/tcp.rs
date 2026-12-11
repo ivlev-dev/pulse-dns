@@ -300,6 +300,10 @@ async fn serve(
 }
 
 fn is_transfer_request(raw: &[u8]) -> bool {
+    if let Some(parsed) = pulse_dns::MessageRef::decode_simple_edns(raw) {
+        return parsed.flags().opcode() == Opcode::QUERY
+            && matches!(parsed.qtype(), Rtype::AXFR | Rtype::IXFR);
+    }
     let Ok(message) = Message::decode(raw, &DecodeLimits::default()) else {
         return false;
     };

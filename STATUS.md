@@ -95,6 +95,10 @@
 - Reader переиспользуется через thread-local (`with_thread_reader`), `Reader`
   держит `Arc<PinTable>`/`Arc<SharedCoord>`; регистрация слота не повторяется
   на каждый запрос.
+- TCP: `is_transfer_request` сначала пробует zero-copy `MessageRef`, полный
+  `Message::decode` только как fallback.
+- Response cache: запись собирается одним `Vec` (outcome-префикс + ответ),
+  без второй копии и `encode_outcome`.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

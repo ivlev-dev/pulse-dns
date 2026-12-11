@@ -423,18 +423,23 @@ impl ResponseCache {
         if !self.enabled || response.len() < 2 {
             return;
         }
-        let mut value = response.to_vec();
-        if let Some(id) = value.get_mut(..2) {
+        let mut value = Vec::with_capacity(response.len() + OUTCOME_PREFIX);
+        value.push(outcome_tag(outcome));
+        value.extend_from_slice(response);
+        if let Some(id) = value.get_mut(OUTCOME_PREFIX..OUTCOME_PREFIX + 2) {
             id.fill(0);
         }
-        if value.len() >= 12 && patch_qname_case(&mut value, key.qname()).is_none() {
+        let Some(payload) = value.get_mut(OUTCOME_PREFIX..) else {
+            return;
+        };
+        if payload.len() >= 12 && patch_qname_case(payload, key.qname()).is_none() {
             return;
         }
-        let charge = ResponseCacheKey::charge() + value.len() + OUTCOME_PREFIX + ENTRY_OVERHEAD;
+        let charge = ResponseCacheKey::charge() + value.len() + ENTRY_OVERHEAD;
         if charge > self.max_bytes_per_shard {
             return;
         }
-        let bytes: Arc<[u8]> = Arc::from(encode_outcome(outcome, value).into_boxed_slice());
+        let bytes: Arc<[u8]> = Arc::from(value.into_boxed_slice());
         let Some(shard) = self.shard(&key) else {
             return;
         };
@@ -533,13 +538,6 @@ impl ResponseCache {
 /// Значение хранится рядом с wire-ответом, чтобы попадание не открывало зону
 /// повторно ради счётчиков `NXDOMAIN`/`NODATA`.
 const OUTCOME_PREFIX: usize = 1;
-
-fn encode_outcome(outcome: CachedOutcome, mut response: Vec<u8>) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(response.len() + OUTCOME_PREFIX);
-    framed.push(outcome_tag(outcome));
-    framed.append(&mut response);
-    framed
-}
 
 fn entry_outcome(entry: &[u8]) -> Option<CachedOutcome> {
     match entry.first().copied()? {
