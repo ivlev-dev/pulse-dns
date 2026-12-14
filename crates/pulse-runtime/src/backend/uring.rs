@@ -926,7 +926,10 @@ impl UringWorker {
         if self.rx.held.is_empty() || self.tx.free_count() < self.tx.high {
             return;
         }
-        while let Some(bid) = self.rx.held.pop() {
+        while self.tx.free_count() < self.tx.high {
+            let Some(bid) = self.rx.held.pop() else {
+                break;
+            };
             self.release_buffer(bid);
         }
     }

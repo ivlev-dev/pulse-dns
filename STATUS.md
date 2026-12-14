@@ -104,6 +104,8 @@
 - Резолвер: при пустом blocklist проверка выходит по `AtomicBool` без
   `RwLock + Arc::clone`; компактная сериализация RRset пишет rdata сразу в
   общий буфер без `Vec` на запись.
+- io_uring: `maybe_flush_held` возвращает provided-буферы только до `high`,
+  без burst-осцилляции backpressure.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.
