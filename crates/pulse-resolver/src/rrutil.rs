@@ -29,12 +29,12 @@ impl RrsetGroup {
 /// Группирует записи по `(owner, type)` без RRSIG.
 pub(crate) fn group_rrsets(records: &[Record]) -> Vec<RrsetGroup> {
     let mut groups: Vec<RrsetGroup> = Vec::new();
-    let mut index: HashMap<(Name, Rtype), usize> = HashMap::new();
+    let mut index: HashMap<(&Name, Rtype), usize> = HashMap::new();
     for record in records {
         if record.rr_type() == Rtype::RRSIG || record.class() != Rclass::IN {
             continue;
         }
-        let key = (record.owner().clone(), record.rr_type());
+        let key = (record.owner(), record.rr_type());
         if let Some(position) = index.get(&key) {
             if let Some(group) = groups.get_mut(*position)
                 && !group.rdatas.contains(record.rdata())

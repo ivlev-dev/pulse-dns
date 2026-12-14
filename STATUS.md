@@ -109,6 +109,9 @@
 - Резолвер: UDP-буфер ответа переиспользуется через thread-local.
 - Холодная валидация: `name_lens` заполняется `push` без предварительного
   зануления всего массива.
+- DNSCrypt TCP: пул воркеров вместо потока на соединение.
+- Резолвер: `group_rrsets` использует заимствованные ключи `(&Name, Rtype)`,
+  без клона `Name` на каждую запись.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

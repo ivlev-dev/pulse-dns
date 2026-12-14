@@ -17,6 +17,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown as SocketShutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -624,7 +625,7 @@ impl DnscryptTcpService {
                     if let Some(&cpu) = cpus.first() {
                         let _ = pulse_runtime::affinity::pin_current(cpu);
                     }
-                    let context = TcpAcceptContext {
+                    let context = Arc::new(TcpAcceptContext {
                         max_connections,
                         max_frame,
                         idle_timeout,
@@ -632,8 +633,46 @@ impl DnscryptTcpService {
                         stats,
                         metrics,
                         dnscrypt,
-                    };
-                    accept_loop(&listener, &context, &shutdown, &connections, &active, &cpus);
+                    });
+                    let workers = std::thread::available_parallelism()
+                        .map_or(4, std::num::NonZero::get)
+                        .min(max_connections.max(1))
+                        .max(1);
+                    let (jobs, receiver) = sync_channel::<TcpJob>(max_connections.max(1));
+                    let receiver = Arc::new(Mutex::new(receiver));
+                    for index in 0..workers {
+                        let receiver = Arc::clone(&receiver);
+                        let shutdown = Arc::clone(&shutdown);
+                        let cpus = Arc::clone(&cpus);
+                        let _ = thread::Builder::new()
+                            .name(format!("pulse-dnscrypt-tcp-{index}"))
+                            .spawn(move || {
+                                if !cpus.is_empty() {
+                                    let cpu = cpus[index % cpus.len()];
+                                    let _ = pulse_runtime::affinity::pin_current(cpu);
+                                }
+                                loop {
+                                    let job = {
+                                        let receiver =
+                                            receiver.lock().unwrap_or_else(PoisonError::into_inner);
+                                        receiver.recv()
+                                    };
+                                    match job {
+                                        Ok(job) if !shutdown.load(Ordering::Acquire) => job(),
+                                        Ok(_) | Err(_) => return,
+                                    }
+                                }
+                            });
+                    }
+                    accept_loop(
+                        &listener,
+                        &context,
+                        &shutdown,
+                        &connections,
+                        &active,
+                        &cpus,
+                        &jobs,
+                    );
                 })
                 .map_err(DnscryptError::tcp)?
         };
@@ -726,6 +765,8 @@ impl DnscryptError {
     }
 }
 
+type TcpJob = Box<dyn FnOnce() + Send + 'static>;
+
 struct TcpAcceptContext {
     max_connections: usize,
     max_frame: usize,
@@ -738,16 +779,25 @@ struct TcpAcceptContext {
 
 fn accept_loop(
     listener: &TcpListener,
-    context: &TcpAcceptContext,
+    context: &Arc<TcpAcceptContext>,
     shutdown: &Arc<AtomicBool>,
     connections: &Arc<Mutex<HashMap<u64, TcpStream>>>,
     active: &Arc<AtomicU64>,
     cpu_affinity: &Arc<Vec<usize>>,
+    jobs: &SyncSender<TcpJob>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _peer)) => {
-                spawn_connection(stream, context, shutdown, connections, active, cpu_affinity);
+                spawn_connection(
+                    stream,
+                    context,
+                    shutdown,
+                    connections,
+                    active,
+                    cpu_affinity,
+                    jobs,
+                );
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(DNSCRYPT_TCP_ACCEPT_POLL);
@@ -764,11 +814,12 @@ fn accept_loop(
 
 fn spawn_connection(
     stream: TcpStream,
-    context: &TcpAcceptContext,
+    context: &Arc<TcpAcceptContext>,
     shutdown: &Arc<AtomicBool>,
     connections: &Arc<Mutex<HashMap<u64, TcpStream>>>,
     active: &Arc<AtomicU64>,
     cpu_affinity: &Arc<Vec<usize>>,
+    jobs: &SyncSender<TcpJob>,
 ) {
     let active_now = usize::try_from(active.load(Ordering::Acquire)).unwrap_or(usize::MAX);
     if active_now >= context.max_connections {
@@ -799,40 +850,28 @@ fn spawn_connection(
     let shutdown = Arc::clone(shutdown);
     let idle_timeout = context.idle_timeout;
     let max_frame = context.max_frame;
-    let cpu = if cpu_affinity.is_empty() {
-        None
-    } else {
-        Some(cpu_affinity[usize::try_from(id).unwrap_or(0) % cpu_affinity.len()])
-    };
-    let spawned = thread::Builder::new()
-        .name(format!("pulse-dnscrypt-tcp-{id}"))
-        .spawn(move || {
-            if let Some(cpu) = cpu {
-                let _ = pulse_runtime::affinity::pin_current(cpu);
-            }
-            let _guard = guard;
-            if let Err(error) = handle_tcp_connection(
-                stream,
-                &dnscrypt,
-                &admin,
-                &stats,
-                &metrics,
-                &shutdown,
-                idle_timeout,
-                max_frame,
-            ) {
-                metrics.dnscrypt_tcp_error();
-                crate::logging::debug(
-                    "dnscrypt_tcp_connection",
-                    &format!("connection {id} closed with error: {error}"),
-                );
-            }
-        });
-    if let Err(error) = spawned {
-        crate::logging::warn(
-            "dnscrypt_tcp_spawn",
-            &format!("cannot spawn DNSCrypt TCP connection thread: {error}"),
-        );
+    let _ = cpu_affinity;
+    let job: TcpJob = Box::new(move || {
+        let _guard = guard;
+        if let Err(error) = handle_tcp_connection(
+            stream,
+            &dnscrypt,
+            &admin,
+            &stats,
+            &metrics,
+            &shutdown,
+            idle_timeout,
+            max_frame,
+        ) {
+            metrics.dnscrypt_tcp_error();
+            crate::logging::debug(
+                "dnscrypt_tcp_connection",
+                &format!("connection {id} closed with error: {error}"),
+            );
+        }
+    });
+    if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = jobs.try_send(job) {
+        context.metrics.dnscrypt_tcp_rejected();
     }
 }
 
