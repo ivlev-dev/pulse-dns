@@ -8,6 +8,7 @@
 //! текущий запрос; persistent-состояние на upstream не ведётся (см.
 //! ограничения крейта).
 
+use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pulse_dns::{DecodeLimits, Edns, Flags, Message, Question, Rcode};
 
 use crate::error::ResolverError;
+
+thread_local! {
+    static UDP_RESPONSE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Параметры upstream-клиента.
 #[derive(Debug, Clone, Copy)]
@@ -237,32 +242,38 @@ impl UpstreamClient {
         socket.set_read_timeout(Some(timeout))?;
         socket.send_to(&prepared.bytes, server)?;
 
-        let mut buffer = vec![0_u8; self.options.max_response_bytes.clamp(512, 65_535)];
-        loop {
-            check_deadline(deadline, cancel)?;
-            match socket.recv_from(&mut buffer) {
-                Ok((length, peer)) => {
-                    if peer != server {
-                        continue;
-                    }
-                    let Some(bytes) = buffer.get(..length) else {
-                        continue;
-                    };
-                    let message = Message::decode(bytes, &DecodeLimits::default())?;
-                    verify_response(&message, bytes, prepared)?;
-                    return Ok(message);
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(ResolverError::Timeout);
-                }
-                Err(error) => return Err(ResolverError::Io(error)),
+        let needed = self.options.max_response_bytes.clamp(512, 65_535);
+        UDP_RESPONSE.with(|cell| {
+            let mut buffer = cell.borrow_mut();
+            if buffer.len() < needed {
+                buffer.resize(needed, 0);
             }
-        }
+            loop {
+                check_deadline(deadline, cancel)?;
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, peer)) => {
+                        if peer != server {
+                            continue;
+                        }
+                        let Some(bytes) = buffer.get(..length) else {
+                            continue;
+                        };
+                        let message = Message::decode(bytes, &DecodeLimits::default())?;
+                        verify_response(&message, bytes, prepared)?;
+                        return Ok(message);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(ResolverError::Timeout);
+                    }
+                    Err(error) => return Err(ResolverError::Io(error)),
+                }
+            }
+        })
     }
 
     fn query_tcp(

@@ -1466,7 +1466,7 @@ impl<'a> RawNode<'a> {
             interval,
             slots,
             restarts,
-            name_lens: vec![0_u8; n_items_usize],
+            name_lens: Vec::with_capacity(n_items_usize),
             zone_entry: vec![0_u64; n_items_usize.div_ceil(64)],
         })
     }
@@ -1879,15 +1879,13 @@ impl<'a> RawNode<'a> {
                 }
             }
         }
-        if let Some(slot) = self.name_lens.get_mut(index) {
-            *slot = u8::try_from(name_len).map_err(|_| {
-                corrupt(
-                    Some(self.page_no),
-                    CorruptKind::BadName,
-                    CorruptDetail::BadNameEncoding,
-                )
-            })?;
-        }
+        self.name_lens.push(u8::try_from(name_len).map_err(|_| {
+            corrupt(
+                Some(self.page_no),
+                CorruptKind::BadName,
+                CorruptDetail::BadNameEncoding,
+            )
+        })?);
         if let Some(slot) = order_keys.get_mut(index) {
             *slot = current_order;
         }

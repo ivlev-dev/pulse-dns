@@ -106,6 +106,9 @@
   общий буфер без `Vec` на запись.
 - io_uring: `maybe_flush_held` возвращает provided-буферы только до `high`,
   без burst-осцилляции backpressure.
+- Резолвер: UDP-буфер ответа переиспользуется через thread-local.
+- Холодная валидация: `name_lens` заполняется `push` без предварительного
+  зануления всего массива.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.
