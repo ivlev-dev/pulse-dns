@@ -99,6 +99,11 @@
   `Message::decode` только как fallback.
 - Response cache: запись собирается одним `Vec` (outcome-префикс + ответ),
   без второй копии и `encode_outcome`.
+- TLS request/response пулы шардированы (до 16 шардов), глобальный `Mutex`
+  больше не сериализует все соединения.
+- Резолвер: при пустом blocklist проверка выходит по `AtomicBool` без
+  `RwLock + Arc::clone`; компактная сериализация RRset пишет rdata сразу в
+  общий буфер без `Vec` на запись.
 
 - **Zero-copy ответ**: `respond_ref_into` покрывает A/AAAA/MX/TXT/SRV/CNAME/NS/SVCB/HTTPS,
   NXDOMAIN/NODATA, wildcard (unsigned), EDNS без DO; `udp-e2e` allocs/query с 52 → 0–0.01.

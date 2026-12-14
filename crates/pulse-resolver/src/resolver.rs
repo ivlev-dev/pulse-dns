@@ -295,6 +295,7 @@ pub(crate) struct Inner {
     pub(crate) cache: Cache,
     pub(crate) validation: ValidationCache,
     pub(crate) blocklist: RwLock<Arc<Blocklist>>,
+    pub(crate) has_blocklist: AtomicBool,
     pub(crate) static_anchors: RwLock<Arc<Vec<TrustAnchorConfig>>>,
     pub(crate) overrides: Overrides,
     pub(crate) forwarders: Vec<Forwarder>,
@@ -518,6 +519,7 @@ impl Resolver {
                 config,
                 cache,
                 validation,
+                has_blocklist: AtomicBool::new(blocklist.stats().blocked > 0),
                 blocklist: RwLock::new(Arc::new(blocklist)),
                 static_anchors: RwLock::new(static_anchors),
                 overrides,
@@ -864,6 +866,9 @@ impl Resolver {
             .map_err(|_| ResolverError::Internal {
                 reason: "blocklist lock poisoned",
             })?;
+        self.inner
+            .has_blocklist
+            .store(stats.blocked > 0, Ordering::Relaxed);
         *guard = Arc::new(blocklist);
         Ok(stats)
     }
@@ -1318,11 +1323,17 @@ impl Resolver {
     }
 
     fn is_blocked(&self, qname: &Name) -> bool {
+        if !self.inner.has_blocklist.load(Ordering::Relaxed) {
+            return false;
+        }
         let blocklist = self.blocklist();
         blocklist.is_blocked(qname)
     }
 
     fn is_blocked_wire(&self, qname: &[u8]) -> bool {
+        if !self.inner.has_blocklist.load(Ordering::Relaxed) {
+            return false;
+        }
         let blocklist = self.blocklist();
         blocklist.is_blocked_wire(qname)
     }

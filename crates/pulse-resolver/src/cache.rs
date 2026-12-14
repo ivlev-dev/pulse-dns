@@ -1411,14 +1411,19 @@ fn serialize_rrset(
         record.owner().as_wire() == owner && record.rr_type() == rr_type && record.class() == class
     });
     if compact {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(records.len().saturating_mul(16));
         for record in records {
-            let rdata = record.rdata().to_canonical_wire();
-            let Ok(length) = u16::try_from(rdata.len()) else {
+            let start = out.len();
+            out.extend_from_slice(&[0, 0]);
+            record.rdata().write_canonical_wire(&mut out);
+            let Ok(length) = u16::try_from(out.len().saturating_sub(start).saturating_sub(2))
+            else {
                 return (serialize_full(records), false);
             };
-            out.extend_from_slice(&length.to_be_bytes());
-            out.extend_from_slice(&rdata);
+            let Some(slot) = out.get_mut(start..start + 2) else {
+                return (serialize_full(records), false);
+            };
+            slot.copy_from_slice(&length.to_be_bytes());
         }
         return (out, true);
     }

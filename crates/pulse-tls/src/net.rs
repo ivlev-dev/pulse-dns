@@ -523,8 +523,9 @@ fn apply_busy_poll<Fd>(_socket: &Fd, _microseconds: Option<u32>) {}
 /// Пул потокобезопасен и может разделяться между соединениями и серверами.
 pub struct BufferPool {
     chunk: usize,
-    limit: usize,
-    free: Mutex<Vec<Vec<u8>>>,
+    per_shard: usize,
+    free: Box<[Mutex<Vec<Vec<u8>>>]>,
+    next: AtomicUsize,
     allocated: AtomicUsize,
 }
 
@@ -535,10 +536,13 @@ impl BufferPool {
     /// удерживаемых пулом буферов.
     #[must_use]
     pub fn new(chunk: usize, limit: usize) -> Self {
+        let shards = limit.clamp(1, 16);
+        let per_shard = limit.div_ceil(shards);
         Self {
             chunk,
-            limit,
-            free: Mutex::new(Vec::new()),
+            per_shard,
+            free: (0..shards).map(|_| Mutex::new(Vec::new())).collect(),
+            next: AtomicUsize::new(0),
             allocated: AtomicUsize::new(0),
         }
     }
@@ -550,21 +554,28 @@ impl BufferPool {
     /// `prepare` перед использованием среза.
     #[must_use]
     pub fn acquire(self: &Arc<Self>) -> PooledBuffer {
+        let shards = self.free.len();
+        let shard = if shards <= 1 {
+            0
+        } else {
+            self.next.fetch_add(1, Ordering::Relaxed) % shards
+        };
         let buffer = self
             .free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop();
+            .get(shard)
+            .and_then(|pool| pool.lock().unwrap_or_else(PoisonError::into_inner).pop());
         match buffer {
             Some(buffer) => PooledBuffer {
                 buffer: Some(buffer),
                 pool: Arc::clone(self),
+                shard,
             },
             None => {
                 self.allocated.fetch_add(1, Ordering::Relaxed);
                 PooledBuffer {
                     buffer: Some(vec![0_u8; self.chunk]),
                     pool: Arc::clone(self),
+                    shard,
                 }
             }
         }
@@ -576,6 +587,7 @@ impl BufferPool {
 pub struct PooledBuffer {
     buffer: Option<Vec<u8>>,
     pool: Arc<BufferPool>,
+    shard: usize,
 }
 
 impl PooledBuffer {
@@ -634,12 +646,12 @@ impl Drop for PooledBuffer {
         if buffer.capacity() > self.pool.chunk {
             return;
         }
-        let mut free = self
-            .pool
-            .free
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if free.len() < self.pool.limit {
+        let Some(shard) = self.pool.free.get(self.shard) else {
+            self.pool.allocated.fetch_sub(1, Ordering::Relaxed);
+            return;
+        };
+        let mut free = shard.lock().unwrap_or_else(PoisonError::into_inner);
+        if free.len() < self.pool.per_shard {
             free.push(buffer);
         } else {
             self.pool.allocated.fetch_sub(1, Ordering::Relaxed);
